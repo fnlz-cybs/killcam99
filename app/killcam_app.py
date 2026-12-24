@@ -97,6 +97,19 @@ DEFAULTS = {
     "capture_on": True,
     "capture_window": 20,
     "carrier_kills": True,
+    # capture runs: every capture of yours scored by what happened on the way (core.capture_runs)
+    "caprun_on": True,
+    "caprun_min": 7.0,
+    # captures with a multi kill in the sequence (core.captures_with_multi): that multi kill or a higher
+    # one between capmulti_lead seconds before the pickup and the capture. only = nothing else is a clip
+    "capmulti_on": True,
+    "capmulti_from": "ultrakill",
+    "capmulti_lead": 20,
+    "capmulti_only": False,
+    # kill rush (core.kill_rushes): many kills in a short time, also when the multi kill count broke off
+    "rush_on": True,
+    "rush_kills": 8,
+    "rush_window": 20,
     # per combo row (flag return / capture / flag carrier kill): the multi kill it starts at;
     # that one and every higher multi kill count for it
     "return_from": "ultrakill",
@@ -109,6 +122,7 @@ DEFAULTS = {
     "open_as_app": True,
     "notify": True,
     "library_sources": [],
+    "ignored_installs": [],  # other UT folders the player switched off as package donors
     "dev_mode": False,
     "check_updates": True,  # ask GitHub for a newer release when Killcam '99 starts
 }
@@ -125,13 +139,14 @@ def settings() -> dict:
     st = dict(DEFAULTS)
     st.update({k: v for k, v in core.load_settings().items() if k in DEFAULTS})
     st["demo_folder"] = st["demo_folder"] or default_demo_folder()
-    for kind in COMBO_KINDS:
+    for kind in FROM_KINDS:
         if st[kind + "_from"] not in COMBO_ORDER:
             st[kind + "_from"] = DEFAULTS[kind + "_from"]
     return st
 
 
 COMBO_KINDS = ("return", "capture", "carrier")  # flag return, capture, flag carrier kill
+FROM_KINDS = COMBO_KINDS + ("capmulti",)         # every row with a "starts at" multi kill
 
 
 def combo_set(st: dict, kind: str) -> list[str]:
@@ -154,10 +169,18 @@ def clip_args(st: dict) -> list[str]:
          "--part-before", f"{float(st['part_before']):g}", "--part-after", f"{float(st['part_after']):g}",
          "--return-window", f"{float(st['return_window']) if st['return_on'] else 0:g}",
          "--capture-window", f"{float(st['capture_window']) if st['capture_on'] else 0:g}",
+         "--caprun-min", f"{float(st['caprun_min']) if st['caprun_on'] else 0:g}",
          "--settle", f"{float(st['settle']):g}", "--clip-quality", st["clip_quality"], "--format", st["format"],
          "--no-review"]
     if not st["carrier_kills"]:
         a.append("--no-carrier-kills")
+    if st["capmulti_on"]:
+        a += ["--capmulti-on", rx([TRIGGERS[k][2] for k in combo_set(st, "capmulti")]),
+              "--capmulti-lead", f"{float(st['capmulti_lead']):g}"]
+        if st["capmulti_only"]:
+            a.append("--capmulti-only")
+    if st["rush_on"]:
+        a += ["--rush-kills", str(int(st["rush_kills"])), "--rush-window", f"{float(st['rush_window']):g}"]
     if not st["smooth_retry"]:
         a.append("--no-smooth-retry")
     if st["audio_device"]:
@@ -192,27 +215,50 @@ class Job:
         self.started = time.time()
         self.ended: float | None = None
         self.progress: tuple[int, int] | None = None
+        self.part: float | None = None  # how far the bar is (0..1) when known better than progress says
         self.step = "Starting ..."
+        self.last_line_at = time.time()
+        self.dropped = 0  # lines dropped from the start of a very long log (the page counts from there)
         self.proc: subprocess.Popen | None = None
         self.stop_wanted = False
         self.id = secrets.token_hex(4)
         threading.Thread(target=self.run, daemon=True).start()
 
     def add(self, line: str) -> None:
+        try:
+            self._add(line)
+        except Exception as e:  # one odd line must never stop the job's messages (the panel would freeze)
+            self.lines.append(f"(could not read a message line: {type(e).__name__})")
+
+    def _add(self, line: str) -> None:
         line = line.rstrip("\r\n")
+        self.last_line_at = time.time()
+        if line.startswith("@progress "):  # for the bar only, not a message (ReadProgress in the converter)
+            _, n, of, part, text = line.split(" ", 4)
+            self.progress, self.part = (int(n), int(of)), float(part)
+            self.step = f"Reading the demos: {text}"
+            return
         self.lines.append(line)
         if len(self.lines) > 30000:
             del self.lines[:5000]
+            self.dropped += 5000
         body = re.sub(r"^\[\d\d:\d\d:\d\d\] ", "", line)
         m = re.search(r"=== \[(\d+)/(\d+)\]", body)
         if m:
             self.progress = (int(m.group(1)), int(m.group(2)))
+        if re.search(r"^Read \d+ of \d+ demo\(s\) directly|^Scans finished: |^Scan speed: ", body):
+            self.progress = self.part = None  # that step is over: the next one counts from the start
         for pat, fmt in ((r"^Scan: (.+?)(  \(already scanned\))?$", "Scanning {0}"),
                          (r"^Demo: (.+)$", "Recording the moments of {0}"),
                          (r"^Recording: (.+?)  \(", "Listening to {0}"),
                          (r"^Scanning (\d+) demo\(s\) first", "Scanning {0} demo(s) first"),
                          (r"^  muxing|^  corner marker", "Cutting the clips"),
-                         (r"^=== Recording (\d+) choppy moment", "Recording {0} choppy moment(s) again"),
+                         (r"^=== Recording (\d+) choppy (?:or stalled )?moment", "Recording {0} moment(s) again"),
+                         (r"^  checking which package files", "Checking the package files"),
+                         (r"^Reading (\d+) demo\(s\) directly", "Reading {0} demo(s)"),
+                         (r"^Scan speed: .*?; (\d+) demo\(s\)", "Playing {0} demo(s) in UT to find the kills"),
+                         (r"^Scans finished: ", "Planning the recordings"),
+                         (r"^  waiting before starting the next game", "Waiting for free memory before the next game"),
                          (r"^Compiling ", "Building the add-on")):
             m = re.search(pat, body)
             if m:
@@ -220,7 +266,7 @@ class Job:
                 break
 
     def run(self) -> None:
-        env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
+        env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1", KC_PROGRESS="1")
         rc = 0
         for cmd in self.cmds:
             if self.stop_wanted:
@@ -233,8 +279,11 @@ class Job:
                 self.add(f"PROBLEM: could not start: {e}")
                 rc = 1
                 break
-            for raw in iter(self.proc.stdout.readline, b""):
-                self.add(raw.decode("utf-8", "replace"))
+            try:
+                for raw in iter(self.proc.stdout.readline, b""):
+                    self.add(raw.decode("utf-8", "replace"))
+            except Exception as e:
+                self.add(f"PROBLEM: lost the job's messages ({type(e).__name__}: {e})")
             rc = self.proc.wait()
             if rc != 0 and self.kind != "install":
                 break
@@ -258,10 +307,13 @@ class Job:
         new_clips = 0
         if self.state != "running":
             new_clips = sum(1 for x in read_index() if x.get("created", 0) >= self.started - 1)
+        # 'since' and 'next' count every line the job ever wrote, also the ones dropped from the start
+        start = max(0, since - self.dropped)
         return {"id": self.id, "kind": self.kind, "title": self.title, "state": self.state, "rc": self.rc,
-                "started": self.started, "ended": self.ended, "progress": self.progress, "step": self.step,
-                "lines": self.lines[since:], "next": len(self.lines), "new_clips": new_clips,
-                "scans_changed": newest_scan()}
+                "started": self.started, "ended": self.ended, "progress": self.progress, "part": self.part, "step": self.step,
+                "lines": self.lines[start:start + 3000], "next": self.dropped + min(len(self.lines), start + 3000),
+                "new_clips": new_clips, "scans_changed": newest_scan(), "now": time.time(),
+                "quiet": round(time.time() - self.last_line_at)}
 
 
 JOB: Job | None = None
@@ -287,15 +339,16 @@ def start_job(kind: str, body: dict) -> tuple[bool, str]:
                 demos = [str(Path(d)) for d in moments]
                 mf = OUT / "_work" / "moments.json"
                 mf.parent.mkdir(parents=True, exist_ok=True)
-                mf.write_text(json.dumps({Path(d).name: [float(t) for t in ts] for d, ts in moments.items()}),
-                              encoding="utf-8")
+                # a moment: a call time, or {"t", "part", "labels"} for a clip recorded again
+                mf.write_text(json.dumps({Path(d).name: [t if isinstance(t, dict) else float(t) for t in ts]
+                                          for d, ts in moments.items()}), encoding="utf-8")
                 extra = ["--moments", str(mf)]
             write_clip_options(st)  # a running job follows changes made meanwhile (see write_clip_options)
             extra += ["--clip-options", str(clip_options_file())]
             cmds = [py() + [str(CORE), "--clips-only", "--scan-first", *scan_args(st), *clip_args(st), *extra,
                             *(demos or folder)]]
             n_m = sum(len(v) for v in moments.values())
-            title = (f"Record {n_m} picked moment(s)" if moments else
+            title = body.get("title") or (f"Record {n_m} picked moment(s)" if moments else
                      f"Kill clips from {len(demos)} demo(s)" if demos else "Kill clips from all demos not done yet")
         elif kind == "scan":
             redo = bool(demos) or bool(body.get("all"))
@@ -347,6 +400,9 @@ def start_job(kind: str, body: dict) -> tuple[bool, str]:
         elif kind == "library_build":
             cmds = [py() + [str(HERE / "ut_library.py"), "build"]]
             title = "Refresh packages"
+        elif kind == "library_find_installs":
+            cmds = [py() + [str(HERE / "ut_library.py"), "find-installs"], py() + [str(HERE / "ut_library.py"), "build"]]
+            title = "Search this PC for UT folders"
         elif kind == "library_fetch":
             a = []
             for g in body.get("guids") or []:
@@ -500,11 +556,22 @@ def list_demos() -> dict:
 
 
 def demo_moments(f: Path, r: dict, ns) -> list[dict]:
-    """The moments worth a clip in one scanned demo, with the clip options in ns."""
+    """The moments worth a clip in one scanned demo, with the clip options in ns. A capture run
+    carries its score and reasons ('why'), so the Demos page can say why it is a moment."""
     core.refresh_calls(r["messages"], core.demo_player(f.name), core.scan_speed(r, ns)[0])
-    return [{"t": t, "a": a, "b": b, "labels": [core.display(n) for n in names],
+    parts = core.plan_parts(r["messages"], ns)
+    runs = core.capture_runs(r["messages"]) if any("caprun" in n for _a, _b, n, _t in parts) else []
+    out = []
+    for a, b, names, t in parts:
+        m = {"t": t, "a": a, "b": b, "labels": [core.display(n) for n in names],
              "category": core.clip_category(names), "done": core.part_done(f, (a, b, names, t), ns)}
-            for a, b, names, t in core.plan_parts(r["messages"], ns)]
+        if "caprun" in names:
+            why = [x for x in runs if a <= x["t_cap"] <= b and x["score"] >= (getattr(ns, "caprun_min", 0) or 0)]
+            if why:
+                m["why"] = [f"capture run, score {x['score']:g}: " + ", ".join(f"{txt} (+{p:g})" for txt, p in x["reasons"])
+                            for x in why]
+        out.append(m)
+    return out
 
 
 # --------------------------------------------------------------------------------------
@@ -515,7 +582,8 @@ def demo_moments(f: Path, r: dict, ns) -> list[dict]:
 # --------------------------------------------------------------------------------------
 
 CLIP_KEYS = ("triggers", "return_from", "capture_from", "carrier_from", "return_on", "return_window",
-             "capture_on", "capture_window", "carrier_kills", "part_before", "part_after")
+             "capture_on", "capture_window", "carrier_kills", "caprun_on", "caprun_min", "capmulti_on",
+             "capmulti_from", "capmulti_lead", "capmulti_only", "rush_on", "rush_kills", "rush_window", "part_before", "part_after")
 
 
 def compare_file() -> Path:
@@ -587,7 +655,7 @@ def compare_moments(old: list[dict], new: list[dict]) -> tuple[list[dict], int, 
 _REC_CACHE: dict = {}
 
 
-def recording_moments(rec: Path, stt, ns, obs_dir: Path, have: set[str]) -> list[dict]:
+def recording_moments(rec: Path, stt, ns, made: dict[str, list]) -> list[dict]:
     """The moments worth a clip in a recording that was read before, worked out from the saved
     reading with the current clip options (the reading itself is never repeated here)."""
     f = cfg.out() / "stream_scans" / (rec.stem + ".json")
@@ -618,7 +686,7 @@ def recording_moments(rec: Path, stt, ns, obs_dir: Path, have: set[str]) -> list
     ext = stream.clip_ext(rec, ns)
     return [{"t": t, "a": a, "b": b, "labels": [core.display(n) for n in names],
              "category": core.clip_category(names),
-             "done": core.clip_dest(obs_dir, names, rec.stem, t, ext).name.lower() in have}
+             "done": core.same_moment_made(core.clip_name(names, rec.stem, t, ext), made, "obs", rec)}
             for a, b, names, t in parts]
 
 
@@ -639,18 +707,13 @@ def list_recordings() -> dict:
     for x in core.ClipStore(cfg.out()).items:
         if x.get("source") == "obs":
             clips[x.get("origin", "")] = clips.get(x.get("origin", ""), 0) + 1
-    files = []
-    for p in folder.rglob("*"):
-        if p.suffix.lower() in core.VIDEO_EXTS and p.is_file() and not core.inside(p, cfg.out()):
-            files.append(p)
+    files = core.recording_files(folder, ns)
     files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
     cns = core_ns(st)
     cns.player = st.get("player") or ""
     cns.obs_reencode = st["obs_reencode"]
     cns.demos = [st["demo_folder"]]  # where the player name can be looked up
-    cd = core.clip_dirs(cfg.out())
-    have = {f.name.lower() for d in (cd["obs_clips"], cd["rejected"]) if d.is_dir() for f in d.rglob("*") if f.is_file()}
-    have |= {Path(x["file"]).name.lower() for x in core.ClipStore(cfg.out()).deleted}
+    made = core.clips_made(ns)
     rows = []
     for p in files[:400]:
         stt = p.stat()
@@ -660,7 +723,7 @@ def list_recordings() -> dict:
         if known:
             status = "changed" if known[0] != key else (
                 "waiting" if known[1] == "retry" else "read" if known[1] == "read" else "checked")
-        moments = recording_moments(p, stt, cns, cd["obs_clips"], have) if status in ("read", "checked") else []
+        moments = recording_moments(p, stt, cns, made) if status in ("read", "checked") else []
         start, exact = core.recording_start(p, 0)
         rows.append({"name": p.name, "path": str(p), "folder": str(p.parent.relative_to(folder)) if p.parent != folder else "",
                      "size": stt.st_size, "when": start if exact else stt.st_mtime, "status": status,
@@ -684,7 +747,37 @@ def list_clips() -> dict:
         except OSError:
             y["size"] = 0
         items.append(y)
-    return {"items": items, "folder": str(cfg.clips())}
+    return {"items": items, "folder": str(cfg.clips()), "forgettable": len(store.deleted)}
+
+
+def rerecord_moments(ids: list[int], choppy: bool) -> tuple[dict | None, str]:
+    """Clips made from demos, to record again (the Clips page: Record again, Record choppy clips
+    again). Each clip leads back to its demo and the call it was made for; those moments are
+    recorded as picked moments and the new clip takes the old one's place (same file, same entry).
+    Returns ({demo path: [{t, part, labels}]}, job title) or (None, why not)."""
+    store = CLIPS["store"] or core.ClipStore(cfg.out())  # the ids are places in the list the page shows
+    items = [x for x in store.items if x.get("source") == "demo" and x.get("status") != "deleted"
+             and x.get("t_call") is not None and (x["id"] in ids or (choppy and x.get("choppy")
+                                                                     and x.get("status") != "rejected"))]
+    if not items:
+        return None, ("No choppy clips made from demos." if choppy else "Only clips made from demos can be recorded again.")
+    folder = Path(settings()["demo_folder"])
+    moments: dict[str, list[float]] = {}
+    missing = set()
+    for x in items:
+        d = folder / (x.get("origin") or "?")
+        if not d.is_file():
+            missing.add(x.get("origin") or Path(x["file"]).name)
+            continue
+        moments.setdefault(str(d), []).append({"t": float(x["t_call"]), "part": x.get("part"),
+                                               "labels": x.get("labels")})
+    if not moments:
+        return None, "The demo is not in your demo folder any more: " + ", ".join(sorted(missing))
+    n = sum(len(v) for v in moments.values())
+    title = (f"Record {n} choppy clip(s) again" if choppy else f"Record {n} clip(s) again")
+    if missing:
+        title += f" ({len(missing)} demo(s) not in the demo folder: skipped)"
+    return moments, title
 
 
 _health_cache: dict = {}
@@ -744,11 +837,20 @@ def state() -> dict:
             "combo_kills": [{"key": k, "label": v[0].split(" (")[0]} for k in COMBO_ORDER for v in [TRIGGERS[k]]],
             "health": health(), "clips_total": sum(cats.values()), "clips_by_type": cats,
             "clips_new": sum(1 for x in idx if x.get("status") == "new"),
-            "job": JOB.info(len(JOB.lines)) if JOB else None,
+            "job": JOB.info(JOB.dropped + len(JOB.lines)) if JOB else None,
             "here": str(HERE), "out": str(cfg.out()), "clips": str(cfg.clips()), "cpu_threads": os.cpu_count() or 0,
             "game": game_state(), "app": {"name": cfg.APP_NAME, "version": cfg.VERSION},
             "code_changed": code_changed(), "scans_changed": newest_scan(), "update": update_state(),
-            "auto_jobs": core.auto_scan_jobs()}
+            **auto_jobs_info()}
+
+
+def auto_jobs_info() -> dict:
+    """'Auto' for demos at the same time, worked out like the converter does at the start of a run."""
+    try:
+        n, why = core.auto_scan_jobs(explain=True)
+    except Exception as e:  # never let this break the page
+        return {"auto_jobs": 2, "auto_jobs_why": f"could not read this PC ({type(e).__name__})"}
+    return {"auto_jobs": n, "auto_jobs_why": why}
 
 
 _audio_cache: dict = {}
@@ -788,6 +890,50 @@ def open_path(p: Path, select: bool = False) -> None:
             subprocess.Popen(["explorer", str(p)])
     except OSError:
         pass
+
+
+def forget_recorded(names: list[str] | None) -> tuple[int, int]:
+    """'Mark as not recorded': forget that moments were recorded when their clip is gone. Deleted in
+    the app, a clip is remembered (status 'deleted') and its line in parts_done.txt keeps the moment
+    'Recorded', so it is not made again; this drops both for the given demos / recordings (file
+    names; None = all). Clips that still exist (also rejected ones) keep counting as recorded.
+    Returns (clips forgotten, ledger lines dropped)."""
+    import json
+    low = {n.lower() for n in names} if names is not None else None
+    hit = lambda origin: low is None or str(origin or "").lower() in low
+    ns = core.types_ns(out=cfg.out())
+    idx = core.index_file(ns)
+    n_idx = 0
+    try:
+        items = json.loads(idx.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        items = []
+    keep = [x for x in items if not (x.get("status") == "deleted" and hit(x.get("origin")))]
+    if len(keep) < len(items):
+        n_idx = len(items) - len(keep)
+        tmp = idx.with_suffix(".tmp")
+        tmp.write_text(json.dumps(keep, indent=1), encoding="utf-8")
+        os.replace(tmp, idx)
+    exists = {name for _rel, name in core.clip_files(cfg.out())}
+    led = core.parts_ledger(ns)
+    n_led = 0
+    if led.exists():
+        lines = led.read_text(encoding="utf-8").splitlines()
+        out = []
+        for line in lines:
+            cols = line.split("\t")
+            gone = len(cols) >= 3 and hit(cols[0]) and not (len(cols) >= 5 and cols[4].strip().lower() in exists)
+            if not gone:
+                out.append(line)
+        n_led = len(lines) - len(out)
+        if n_led:
+            tmp = led.with_suffix(".tmp")
+            tmp.write_text("".join(l + "\n" for l in out), encoding="utf-8")
+            os.replace(tmp, led)
+    core._CLIP_NAMES.update(t=0.0, root=None)
+    CLIPS["store"] = None
+    _REC_CACHE.clear()
+    return n_idx, n_led
 
 
 def scan_files() -> list[Path]:
@@ -942,7 +1088,9 @@ class Handler(BaseHTTPRequestHandler):
         if rng and (rng.group(1) or rng.group(2)):
             if rng.group(1):
                 start = int(rng.group(1))
-                end = min(int(rng.group(2)), size - 1) if rng.group(2) else size - 1
+                # an open range gets at most 8 MB per answer: a paused clip on the Clips page then
+                # never keeps a connection busy (the browser has only a few per page)
+                end = min(int(rng.group(2)), size - 1) if rng.group(2) else min(size - 1, start + (8 << 20) - 1)
             else:
                 start = max(0, size - int(rng.group(2)))
             self.send_response(206)
@@ -984,7 +1132,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def _post(self, path: str, body: dict) -> None:
         if path == "/api/run":
-            ok, msg = start_job(body.get("kind", ""), body)
+            kind = body.get("kind", "")
+            if kind == "rerecord":  # clips to record again: their moments, as picked moments
+                moments, title = rerecord_moments([int(i) for i in body.get("ids") or []], bool(body.get("choppy")))
+                kind, body = ("clips", {"moments": moments, "title": title}) if moments else ("", {})
+            ok, msg = start_job(kind, body) if kind else (False, title)
             self._json({"ok": ok, "error": None if ok else msg, "id": msg if ok else None})
         elif path == "/api/job-clear":
             global JOB
@@ -1006,11 +1158,11 @@ class Handler(BaseHTTPRequestHandler):
                     t = SETTING_TYPES[k]
                     try:
                         v = (bool(v) if t is bool else int(float(v)) if t is int else float(v) if t is float
-                             else [str(x) for x in v] if k == "library_sources"
+                             else [str(x) for x in v] if k in ("library_sources", "ignored_installs")
                              else [x for x in v if x in TRIGGERS] if t is list else str(v))
                     except (TypeError, ValueError):
                         continue
-                    if k.endswith("_from") and k[:-5] in COMBO_KINDS and v not in COMBO_ORDER:
+                    if k.endswith("_from") and k[:-5] in FROM_KINDS and v not in COMBO_ORDER:
                         continue  # a combo row starts at one of the multi kills
                     cur[k] = v
                 if any(k in cur and cur[k] != before[k] for k in CLIP_KEYS):
@@ -1039,6 +1191,13 @@ class Handler(BaseHTTPRequestHandler):
                 except OSError:
                     pass
             self._json({"ok": True, "settings": settings()})
+        elif path == "/api/forget-recorded":
+            if JOB and JOB.state == "running":
+                self._json({"ok": False, "error": "A job is running; try again when it is done."})
+            else:
+                names = body.get("names")
+                n_idx, n_led = forget_recorded(None if names is None else [Path(str(n)).name for n in names])
+                self._json({"ok": True, "clips": n_idx, "lines": n_led})
         elif path == "/api/demo-remove":
             names = [Path(str(n)).name for n in body.get("names") or []]
             cur = list(core.load_settings().get("hidden_demos") or [])
@@ -1089,7 +1248,7 @@ class Handler(BaseHTTPRequestHandler):
             o = cfg.out()
             cd = core.clip_dirs(o)
             target = {"demos": Path(st["demo_folder"]), "recordings": Path(st["obs_folder"]),
-                      "clips": cd["clips"], "obs_clips": cd["obs_clips"], "scans": o / "scans", "all_clips": cfg.clips(),
+                      "scans": o / "scans", "all_clips": cfg.clips(),
                       "rejected": cd["rejected"], "app": cfg.ROOT, "log": cfg.LOG,
                       "game": cfg.game() or HERE, "packs": cfg.PACKS, "library_csv": lib.CSV}.get(what)
             if what == "file" and body.get("path"):
@@ -1297,6 +1456,17 @@ def diagnostics() -> str:
     return "\n".join(lines)
 
 
+# Edge keeps a page that is out of sight on a short leash: timers once a minute, or the page frozen
+# ('sleeping tabs', efficiency mode). The game covers the window while it records, so the panel stood
+# still at "7 of 29" while the work went on. The app window therefore runs as its own Edge instance
+# (own profile folder in data\window, so these switches count) that is never throttled.
+APP_WINDOW_FLAGS = ["--disable-background-timer-throttling", "--disable-renderer-backgrounding",
+                    "--disable-backgrounding-occluded-windows",
+                    "--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling,"
+                    "msEdgeSleepingTabs,msEfficiencyMode,TabFreeze",
+                    "--no-first-run", "--no-default-browser-check", "--disable-sync"]
+
+
 def open_window(url: str) -> None:
     """An app window (Edge without address bar and tabs), else the normal browser."""
     if IS_WINDOWS and settings().get("open_as_app", True):
@@ -1304,7 +1474,8 @@ def open_window(url: str) -> None:
                     os.path.expandvars(r"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe")):
             if Path(exe).exists():
                 try:
-                    subprocess.Popen([exe, f"--app={url}", "--window-size=1480,940"])
+                    subprocess.Popen([exe, f"--app={url}", "--window-size=1480,940", *APP_WINDOW_FLAGS,
+                                      f"--user-data-dir={cfg.DATA / 'window'}"])
                     return
                 except OSError:
                     break

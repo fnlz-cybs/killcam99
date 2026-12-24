@@ -26,6 +26,9 @@ var config string UVSegments;      // mode 3: "start:end,start:end,..." in demo 
 var config float UVWait;           // mode 3: demo seconds to play before the first jump
 var config float UVSettle;         // mode 3: jump this many demo seconds before a part starts
 var config bool  UVNoWindows;      // keep UT's window layer (menus, console window) off the picture
+var config bool  UVActorStats;     // developers: with every progress line, log how many actors there are (by class)
+var config bool  UVTidy;           // switch off the lights of hidden (spent, pooled) effects, see UVTidyLights
+var config bool  UVClearAfterJump; // mode 3: remove the effects a jump left behind, see UVClearJumpEffects
 
 var bool   UVInDemo, UVSpeedSet, UVFinished;
 var int    UVCount, UVHooks;
@@ -33,6 +36,8 @@ var float  UVNextProgress;
 var float  UVSegS[32], UVSegE[32];
 var int    UVSegN, UVSegI, UVPhase, UVPhaseTicks;  // phase 0 jump, 1 jumping, 4 settle, 2 part, 3 outro
 var float  UVOutroUntil;
+var float  UVNextTidy;
+var int    UVTidied;
 var bool   UVParsed;
 
 event Tick( float Delta )
@@ -221,6 +226,8 @@ function UVSegmentTick( DemoPlaybackSpec D, float T )
 				return;
 		}
 		UVPhase = 4;
+		if ( UVClearAfterJump && D.Driver != None )
+			UVClearJumpEffects(D, T);
 	}
 	if ( UVPhase == 4 )
 	{
@@ -257,6 +264,127 @@ exec function Disconnect()
 	}
 	if ( Viewport != None && Viewport.Actor != None )
 		Viewport.Actor.ClientTravel("?failed", TRAVEL_Absolute, false);
+}
+
+// developers: the number of actors and the classes with the most of them
+function UVLogActors(DemoPlaybackSpec D, float T)
+{
+	local Actor A;
+	local int Total, Hidden, i, j, Best;
+	local name Cls[64];
+	local int Cnt[64];
+	local int N;
+	local string S;
+
+	foreach D.AllActors(class'Actor', A)
+	{
+		Total++;
+		if ( A.bHidden || A.DrawType == DT_None )
+			Hidden++;
+		for ( i = 0; i < N; i++ )
+			if ( Cls[i] == A.Class.Name )
+				break;
+		if ( i < N )
+			Cnt[i]++;
+		else if ( N < 64 )
+		{
+			Cls[N] = A.Class.Name;
+			Cnt[N] = 1;
+			N++;
+		}
+	}
+	S = "UT2VID ACTORS t=" $ T $ " total=" $ Total $ " hidden=" $ Hidden;
+	for ( j = 0; j < 8; j++ )
+	{
+		Best = -1;
+		for ( i = 0; i < N; i++ )
+			if ( Cnt[i] > 0 && (Best < 0 || Cnt[i] > Cnt[Best]) )
+				Best = i;
+		if ( Best < 0 )
+			break;
+		S = S $ " " $ Cls[Best] $ "=" $ Cnt[Best];
+		Cnt[Best] = -Cnt[Best];
+	}
+	Log(S, 'UT2Vid');
+}
+
+// Spent effects that a mod keeps for reuse stay in the level hidden, and keep their light. UT draws
+// the light of a hidden actor. InstaGibPlus 9 pools its shock beams (ClientSuperShockBeam) this
+// way and leaves their light on; after a seek through a long demo there are thousands of them,
+// and every one is a dynamic light the renderer handles each frame: 3 frames a second instead of
+// 60. A hidden effect gives no light in the game anyway, so its light is switched off; when the mod
+// uses the actor again it sets the light itself.
+function UVTidyLights( DemoPlaybackSpec D, float T )
+{
+	local Effects E;
+	local int N;
+
+	foreach D.AllActors(class'Effects', E)
+		if ( E.bHidden && E.LightType != LT_None && !E.bStatic )
+		{
+			E.LightType = LT_None;
+			N++;
+		}
+	if ( N > 0 )
+	{
+		UVTidied += N;
+		if ( N >= 20 )
+			Log("UT2VID TIDY lights=" $ N $ " total=" $ UVTidied $ " t=" $ T, 'UT2Vid');
+	}
+}
+
+// A jump plays the demo up to the target at high speed. Effects spawned on the way (shock
+// explosions, rings, beams, blood) pile up: thousands of them, and they all end at the same
+// moment a bit later (when the game's clock catches up, e.g. at a match start), which costs a
+// second of stutter in the clip. They belong to the demo time before the jump, so they go now.
+// Only effects this game spawned itself (Role = authority on a demo client), only kinds with more
+// than 32 of them visible (piles, not a shield belt per player). Pooled shock beams of
+// InstaGibPlus are kept (the mod reuses them) but hidden, dark and without their follow-up puffs.
+function UVClearJumpEffects( DemoPlaybackSpec D, float T )
+{
+	local Effects E;
+	local name Cls[64];
+	local int Cnt[64];
+	local int N, i, Gone, Hid;
+
+	foreach D.AllActors(class'Effects', E)
+		if ( !E.bStatic && !E.bHidden && E.Role == ROLE_Authority )
+		{
+			for ( i = 0; i < N; i++ )
+				if ( Cls[i] == E.Class.Name )
+					break;
+			if ( i < N )
+				Cnt[i]++;
+			else if ( N < 64 )
+			{
+				Cls[N] = E.Class.Name;
+				Cnt[N] = 1;
+				N++;
+			}
+		}
+	foreach D.AllActors(class'Effects', E)
+		if ( !E.bStatic && !E.bHidden && E.Role == ROLE_Authority )
+		{
+			for ( i = 0; i < N; i++ )
+				if ( Cls[i] == E.Class.Name )
+					break;
+			if ( i >= N || Cnt[i] <= 32 )
+				continue;
+			if ( E.IsA('ClientSuperShockBeam') )
+			{
+				E.SetTimer(0, false);
+				E.bHidden = true;
+				E.LightType = LT_None;
+				E.Disable('Tick');
+				Hid++;
+			}
+			else
+			{
+				E.Destroy();
+				Gone++;
+			}
+		}
+	Log("UT2VID CLEARED t=" $ T $ " removed=" $ Gone $ " beams=" $ Hid, 'UT2Vid');
 }
 
 function UVPoll()
@@ -334,6 +462,12 @@ function UVPoll()
 	UVHookPlayer(D);
 
 	T = D.Driver.GetCurrentTime();
+	// twice a second in real time (and at once after a jump back in demo time)
+	if ( UVTidy && (D.Level.TimeSeconds >= UVNextTidy || D.Level.TimeSeconds < UVNextTidy - 1.0) )
+	{
+		UVNextTidy = D.Level.TimeSeconds + 0.5 * D.Level.TimeDilation;
+		UVTidyLights(D, T);
+	}
 	if ( UVMode == 3 )
 		UVSegmentTick(D, T);
 	if ( UVProgressEvery > 0 && T >= UVNextProgress )
@@ -342,6 +476,8 @@ function UVPoll()
 		// td: the level's time dilation (the server's game speed, 1.1 in 'hardcore'), so the
 		// converter can apply the game's 3 second multi kill rule in game seconds
 		Log("UT2VID PROGRESS t=" $ T $ " td=" $ D.Level.TimeDilation $ " speed=" $ D.Driver.mySpeed, 'UT2Vid');
+		if ( UVActorStats )
+			UVLogActors(D, T);
 	}
 }
 
@@ -355,4 +491,6 @@ defaultproperties
 	UVQuitWhenDone=True
 	UVProgressEvery=60.0
 	UVNoWindows=True
+	UVTidy=True
+	UVClearAfterJump=True
 }

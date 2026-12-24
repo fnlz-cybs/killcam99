@@ -5,7 +5,8 @@ An installed copy looks like this; only the first three are meant to be seen:
     Killcam99\
       Killcam99.bat          start here
       README.txt             the manual
-      Clips\                 finished videos: Demos\<type>\, Recordings\, Rejected\
+      Clips\                 finished videos, all together; rejected ones in Rejected\
+                             (before 1.4.0: Demos\<kind>\, Recordings\<kind>\; those clips stay there)
       app\                   (hidden) everything else:
         *.py, *.html          the program          (APP)
         python\, tools\       portable Python, ffmpeg
@@ -28,7 +29,7 @@ from pathlib import Path
 
 APP_NAME = "Killcam '99"
 APP_ID = "killcam99"
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 
 APP = Path(__file__).resolve().parent
 INSTALLED = APP.name.lower() == "app"
@@ -114,7 +115,8 @@ def _merge(src: Path, dst: Path) -> None:
 
 def migrate_layout(log=print) -> None:
     """Before 1.1 one output folder held the clips and the work files together. Videos go to the
-    Clips folder (Demos, Recordings, Rejected), the rest to data/work; the clip list follows."""
+    Clips folder (in Demos, Recordings and Rejected, sorted as they were), the rest to data/work;
+    the clip list follows."""
     st = load()
     old = st.get("out_folder")
     if not old:
@@ -183,7 +185,7 @@ def out() -> Path:
 
 
 def clips() -> Path:
-    """Where finished videos go (with Demos, Recordings and Rejected inside)."""
+    """Where finished videos go (rejected ones in Rejected inside it)."""
     c = load().get("clips_folder")
     return Path(c) if c else ROOT / "Clips"
 
@@ -199,6 +201,184 @@ def same(a: Path | str | None, b: Path | str | None) -> bool:
 
 def system_dir(root: Path) -> Path:
     return root / "System64" if (root / "System64" / "UnrealTournament.exe").is_file() else root / "System"
+
+
+# ---------------- other UT folders on this PC: read-only package donors ----------------
+# A player keeps playing in their own UT, which downloads new mod and map versions into its Cache.
+# Demos recorded there need exactly those versions, so every UT folder on this PC is a place to
+# copy a package version from (never written to). Cheap places are checked on every run; a
+# whole-PC search (scan_pc_installs) runs once and is remembered in settings (found_installs).
+
+UT_COMMON = ["UnrealTournament", "Games\\UnrealTournament", "UT99", "Games\\UT99", "OldUnreal\\UnrealTournament",
+             "GOG Games\\Unreal Tournament GOTY", "Unreal Tournament",
+             "Program Files (x86)\\Unreal Tournament", "Program Files\\Unreal Tournament",
+             "Program Files (x86)\\GOG Galaxy\\Games\\Unreal Tournament GOTY",
+             "Program Files (x86)\\Steam\\steamapps\\common\\Unreal Tournament",
+             "Program Files\\Steam\\steamapps\\common\\Unreal Tournament",
+             "SteamLibrary\\steamapps\\common\\Unreal Tournament", "OldUnreal\\Unreal Tournament"]
+SCAN_SKIP = {"windows", "program files", "program files (x86)", "programdata", "$recycle.bin", "appdata",
+             "system volume information", "node_modules", ".git", "__pycache__", "site-packages", "winsxs",
+             "recovery", "$windows.~bt", "$windows.~ws", "msocache", "perflogs"}
+RESCAN_DAYS = 30
+
+
+def home() -> Path:
+    return Path(os.environ.get("USERPROFILE", str(Path.home())))
+
+
+def _key(p: Path | str) -> str:
+    try:
+        return str(Path(p).resolve()).lower()
+    except OSError:
+        return str(p).lower()
+
+
+def ut_root(p: Path | str | None) -> Path | None:
+    """The UT folder for a path (the folder itself, or its parent when System was picked)."""
+    if not p:
+        return None
+    p = Path(p)
+    if p.name.lower() in ("system", "system64"):
+        p = p.parent
+    return p if is_ut_folder(p) else None
+
+
+def drives() -> list[str]:
+    """Fixed and removable drives (no network or CD drives)."""
+    if os.name != "nt":
+        return ["/"]
+    import ctypes
+    out = []
+    try:
+        mask = ctypes.windll.kernel32.GetLogicalDrives()
+        for i in range(26):
+            if mask & (1 << i):
+                d = f"{chr(65 + i)}:\\"
+                if ctypes.windll.kernel32.GetDriveTypeW(d) in (2, 3):
+                    out.append(d)
+    except (AttributeError, OSError):
+        out = [f"{c}:\\" for c in "CDEFGH" if Path(f"{c}:\\").exists()]
+    return out
+
+
+def registry_installs() -> list[Path]:
+    out = []
+    if os.name != "nt":
+        return out
+    try:
+        import winreg
+    except ImportError:
+        return out
+    for root, key in [(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Unreal Technology\Installed Apps\UnrealTournament"),
+                      (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Unreal Technology\Installed Apps\UnrealTournament"),
+                      (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Unreal Technology\Installed Apps\UnrealTournament")]:
+        try:
+            with winreg.OpenKey(root, key) as k:
+                out.append(Path(winreg.QueryValueEx(k, "Folder")[0]))
+        except OSError:
+            pass
+    return out
+
+
+def common_installs() -> list[Path]:
+    return [Path(d) / sub for d in drives() for sub in UT_COMMON]
+
+
+def desktop_installs(depth: int = 3) -> list[Path]:
+    """UT folders on the Desktop (up to `depth` folders deep)."""
+    base = home() / "Desktop"
+    out = []
+    if not base.is_dir():
+        return out
+    for dirpath, dirnames, _ in os.walk(base):
+        here = Path(dirpath)
+        if is_ut_folder(here):
+            out.append(here)
+            dirnames[:] = []
+            continue
+        if len(here.relative_to(base).parts) >= depth:
+            dirnames[:] = []
+    return out
+
+
+def ut_installs(include_saved: bool = True, include_ignored: bool = False) -> list[tuple[Path, str]]:
+    """[(UT folder, why it is here)] of every other UT folder Killcam '99 may copy package versions
+    from, best first: the one the copy was made from, the registry's, the Desktop's, the ones the
+    whole-PC search found. Never the game folder itself or anything inside Killcam '99."""
+    st = load()
+    cands: list[tuple[Path | str, str]] = []
+    if st.get("source_folder"):
+        cands.append((st["source_folder"], "the UT folder your copy came from"))
+    m = manifest()
+    if m.get("game"):
+        cands.append((m["game"], "your own UT folder"))
+    cands += [(p, "registry") for p in registry_installs()]
+    cands += [(p, "Desktop") for p in desktop_installs()]
+    cands += [(p, "common place") for p in common_installs()]
+    if include_saved:
+        cands += [(p, "found on this PC") for p in st.get("found_installs") or []]
+    ignored = {_key(p) for p in st.get("ignored_installs") or []}
+    g = game()
+    skip = {_key(g)} if g else set()
+    out, seen = [], set(skip)
+    for c, why in cands:
+        r = ut_root(c)
+        if not r:
+            continue
+        k = _key(r)
+        if k in seen or same(r, APP) or _key(r).startswith(_key(APP) + os.sep):
+            continue
+        if k in ignored and not include_ignored:
+            continue
+        seen.add(k)
+        out.append((r, why))
+    docs = home() / "Documents" / "UnrealTournament"  # 469 can keep a per-user Cache there
+    if (docs / "Cache" / "cache.ini").exists() and _key(docs) not in seen \
+            and (include_ignored or _key(docs) not in ignored):
+        out.append((docs, "Documents"))
+    return out
+
+
+def installs_scan_due() -> bool:
+    import time
+    t = load().get("installs_scanned_at")
+    return not t or time.time() - float(t) > RESCAN_DAYS * 86400
+
+
+def scan_pc_installs(log=print) -> list[Path]:
+    """Walk every fixed and removable drive for UT folders (only folder names are read) and
+    remember them in settings (found_installs). Takes a few minutes on a big disk."""
+    import time
+    found: list[Path] = []
+    ds = drives()
+    for n, d in enumerate(ds, 1):
+        log(f"=== [{n}/{len(ds)}] ===")
+        log(f"Searching {d} for Unreal Tournament folders ...")
+        before = len(found)
+        stack = [d]
+        while stack:
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    subs = [e for e in it if e.is_dir(follow_symlinks=False)]
+            except OSError:
+                continue
+            names = {e.name.lower() for e in subs}
+            if ("system" in names or "system64" in names) and is_ut_folder(cur):
+                found.append(Path(cur))
+                continue
+            for e in subs:
+                low = e.name.lower()
+                if low in SCAN_SKIP or low.startswith("_backup"):
+                    continue
+                stack.append(e.path)
+        for p in found[before:]:
+            log(f"  {p}")
+        log(f"  {len(found) - before} UT folder(s) on {d}")
+    found.sort(key=lambda p: str(p).lower())
+    save(found_installs=[str(p) for p in found], installs_scanned_at=time.time())
+    log(f"Found {len(found)} Unreal Tournament folder(s) on this PC; Killcam '99 only reads them.")
+    return found
 
 
 # ---------------- direct mode: remember every change so it can be undone ----------------

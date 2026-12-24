@@ -1,5 +1,5 @@
 ===============================================================================
-  KILLCAM '99   version 1.3.0
+  KILLCAM '99   version 1.4.0
   Turns your Unreal Tournament demos and recordings into kill clips
 ===============================================================================
 
@@ -50,11 +50,11 @@
 
   Killcam99.bat     Start Killcam '99. Also accepts files dropped on it.
   README.txt        This manual.
-  Clips\            Your finished videos. Created on the first start.
-     Demos\           clips made from demos, one folder per kind of moment
-                      (Monster Kill, Godlike, Flag Return, ...)
-     Recordings\      clips cut from your OBS / Streamlabs recordings
+  Clips\            Your finished videos, all in this one folder. Created on
+                    the first start.
      Rejected\        clips you rejected; Restore in the app puts them back
+     Demos\, Recordings\   only if you had clips before 1.4.0: those stay
+                      where they are
   app\              Everything Killcam '99 needs to run. This folder is
                     hidden; you never have to open it. Inside:
      python\          a private copy of Python (nothing is installed on
@@ -168,9 +168,18 @@
     To bring demos back: open the "Removed" filter, tick them (the box at the
     top of the list ticks all) and press "Put back".
 
+  Recording moments again after deleting their clips
+    A clip you delete in Clips is remembered, so its moment stays
+    "Recorded" and is not made again. To record such moments again, tick the
+    demos and press "Mark as not recorded", or press "Forget deleted clips"
+    in Clips for all of them. Clips that still exist stay recorded.
+
   Picking moments yourself
     1. Press "Find kills in demos not looked at yet". This is fast and
-       records nothing.
+       records nothing. Since 1.4.0 Killcam '99 reads the demo files itself
+       instead of playing them in UT: a 15-minute demo takes 1 to 2
+       seconds, several are read at once. UT is only started for a demo it
+       cannot read that way (a package missing, for instance).
     2. Each demo now shows its moments, for example "4:30 Monster Kill".
     3. Click the moments you want; they turn blue.
     4. Press "Record these moments" in the bar that appears.
@@ -188,7 +197,10 @@
 
   While recording
     * UT opens in a window and plays the moments. Recording runs in the
-      background: you can use other programs, but do not minimise the game.
+      background: you can use other programs, and other windows may cover
+      the game. Do not minimise it: a minimised game stops drawing. If it
+      happens anyway, Killcam '99 puts the window back (behind yours) and
+      records the moments that were playing again.
     * Every sound your PC plays ends up in the clip, so keep music, videos and
       voice chat quiet. To record from a specific sound device, choose it in
       Options > Speed and sound.
@@ -197,23 +209,44 @@
 
   Choppy moments
     After cutting each clip, Killcam '99 checks that the picture stays
-    smooth: a stretch where the game showed far fewer new frames than usual
-    (it looks like low fps) counts as choppy. The seconds after you die are
-    left out, because a still picture there is normal.
+    smooth: a stretch where the view moves but the game showed far fewer
+    new frames than usual (it looks like low fps) counts as choppy. A still
+    view is not: while you stand, crouch or are dead, only the other players
+    move, and they move only as often as the server sent them, so a still
+    picture repeats a lot by nature.
+    It also checks that the game kept up: when a moment took clearly longer
+    to play than it lasts, or the recording got far fewer seconds of video
+    than it ran, the game stalled. Such a moment counts like a choppy one.
     A choppy moment is not saved straight away. It is recorded once more at
     the end of the queue, with as much of your PC as possible for the game:
     high priority for UT and the recording, the lightest recording settings,
     3 seconds more settle time after each jump, and the game window in front
     (so it takes over your screen for a moment).
     * Smooth this time: that recording is kept, as a normal clip.
-    * Still choppy: the smoother of the two recordings is kept, marked with
-      a "Choppy" warning (section 7). When both stutter at the same spot,
-      the clip says "the stutter is in the demo itself": the lag happened
-      while the demo was recorded (the player's PC or connection), and no
-      recording can fix that.
+    * Still choppy: the better of the two recordings is kept (a recording
+      that stalled always loses), marked with a "Choppy" warning (section
+      7); "(both recordings)" means the second try stuttered too.
     If you stop before the end of the queue, those moments are simply
     recorded again next time. To skip the second try, switch off "Record
     choppy moments again at the end of the queue" (section 8).
+    To try a choppy clip once more later (for example after an update),
+    press "Record again" on it in Clips, or "Record choppy clips again" in
+    the Clips toolbar for all of them (section 7).
+
+  Demos with InstaGibPlus 9 (shock beams that stutter)
+    InstaGibPlus 9 keeps every spent shock beam in the level, hidden, for
+    reuse, and leaves its light on. After Killcam '99 jumps through a long
+    demo there can be 15,000 to 20,000 of them, and the game draws every
+    light, even of a hidden beam: a few frames a second instead of 60.
+    Since 1.3.3 the kill detection add-on switches the light of hidden
+    beams (and other hidden effects) off; nothing visible changes.
+    A jump also leaves the effects of the skipped demo time behind (often
+    5,000 or more explosions, rings and beams, out of sight). They all end
+    at once a little later, for example when a match starts, which gave a
+    second of stutter. Since 1.3.3 they are removed when a jump is done,
+    before the part is recorded; effects of the part itself are not touched.
+    The new add-on is put in the game by itself at the start of the next
+    run.
 
   Finding kills again
     "Find kills in all demos again" looks at every demo once more. Useful
@@ -263,7 +296,9 @@
      "13:29 Multi Kill + Flag Return"; a tick means it is cut already.
      Click the moments you want (they turn blue) and press "Cut these
      moments". That takes only seconds: the saved reading is used.
-  3. The clips go to Clips\Recordings.
+  3. The clips go to the Clips folder, next to the ones from your demos. Their
+     names start with the name of the recording, for example
+       2026-04-19 21-40-02 - 13m29s - Multi Kill + Flag Return.mp4
 
   Per recording: "Find moments" reads one new recording, "Cut all" cuts all
   its moments that are not cut yet, "Read again" reads it from scratch and
@@ -315,17 +350,31 @@
   announcer calls are not where they should be. A red "Choppy" label means
   the clip stutters even after a second recording (section 5, "Choppy
   moments"); the line below it says where. Watch it and decide: Keep it if
-  the stutter is not in the part that matters, Reject it otherwise.
+  the stutter is not in the part that matters, Reject it otherwise, or press
+  "Record again" to record that moment once more from its demo (the new clip
+  takes the old one's place). "Record choppy clips again" in the toolbar
+  does this for every choppy clip at once; the filter "Choppy" shows them.
 
   Use the filters to show only new clips, kept ones, clips with a warning,
-  one kind of moment, or only clips from demos or from recordings. The
-  counters show how much space your clips take. Deleting a clip file in
+  choppy ones, one kind of moment, or only clips from demos or from
+  recordings. The counters show how much space your clips take. Deleting a clip file in
   Explorer works too, but such a clip is not remembered and is made again
   the next time.
 
+  A multi kill the game called more than once in a clip gets its count:
+    2026-04-19 21.42 - Rune - 07m00s - x3 Monster Kill.mp4
+  Every Monster Kill call counts: UT calls it for the 5th kill of a streak and
+  for each one after it, so 7 kills in one streak are x3 Monster Kill, and so
+  are three separate Monster Kills in one clip. Clips you already have keep
+  their names.
+
   Clip file names tell you everything: date and time of the match, the map,
   the time in the match and what happened, for example
-    2026-04-19 21.42 CTF-Rune - 07m00s Monster Kill + Flag Return.mp4
+    2026-04-19 21.42 - Rune - 07m00s - Monster Kill + Flag Return.mp4
+  Sorted by name, the clips of one match stand together in the order they
+  happened. To see one kind of moment (Monster Kill, Flag Return, ...), use the
+  buttons on the Clips page. Two clips that would get the same name: the second
+  one ends in (2).
 
 
 -------------------------------------------------------------------------------
@@ -352,6 +401,37 @@
                   These are separate from the multi kills above: a multi kill
                   you left unticked there can still make a combo clip here,
                   and the other way round.
+    Capture runs  every capture of yours, from taking their flag to scoring,
+                  gets points for what happened on the way:
+                    carrying the flag          1 per 10 s (up to 4)
+                    each kill with the flag    1.5
+                    biggest multi kill on it   1 (Double) to 4 (Monster+)
+                    a spree on the way         1
+                    you killed their flag carrier or returned your own
+                    flag shortly before        2 each
+                    both flags out             1
+                    a full run from their base 1
+                    took it back after dropping it   1 (up to 2)
+                  A run with at least the points you set (standard 7) is a
+                  "Capture Run" clip, from the start of the run to the
+                  capture, even without a big multi kill. Point to one on
+                  the Demos page to see its points.
+    Captures with a multi kill
+                  every capture of yours with at least the multi kill you pick
+                  (standard Ultra Kill) in the sequence. The sequence starts 20
+                  seconds before you take their flag (you can change that) and
+                  ends when you score, however long the run is. The combo "then
+                  you capture" above only looks a fixed number of seconds after
+                  the multi kill, so it misses captures at the end of a long run.
+                  "Search only for these captures" makes these the only moments;
+                  your other choices are kept and count again when you switch it
+                  off. The Demos page has the same switch above the list: "Only
+                  captures with ... or higher".
+    Kill rush     at least 8 kills within 20 seconds (you can change both). The
+                  game starts its multi kill count over after a gap of 3
+                  seconds, so a rush like that can pass with only a Double
+                  Kill. Left out when another clip shows all of it; a clip that
+                  shows only a part of it is made longer.
     Only your own announcer calls count, so other players' sprees never make
     a clip. A multi kill counts by the name the game showed: some mods name
     kill counts differently (one calls 4 kills a Mega Kill, plain UT calls
@@ -393,8 +473,19 @@
     1. your game folder
     2. the base pack that ships with Killcam '99 (137 versions that demos
        often need)
-    3. your own package folders (add them on the Packages page)
-    4. packages found online earlier
+    3. packages found online earlier
+    4. the UT folder your copy was made from: you keep playing there, so its
+       Cache has the newest mod and map versions your new demos need
+    5. your own package folders (add them on the Packages page)
+    6. every other Unreal Tournament folder on this PC: the ones on your
+       Desktop, the one in the registry, the usual install places, and the
+       ones "Search this PC for UT folders" found on any drive (also USB and
+       backup drives). Killcam '99 searches the whole PC by itself once when
+       a package is in none of these places, and again after 30 days.
+    In each folder it reads the Cache (also cache files whose cache.ini line
+    is gone, and the CachePath and Paths of that UT's own ini), the package
+    folders, .uz redirect files, and archives you saved (Downloads, your
+    package folders) that are named after the package.
     When a demo needs one, only that exact version is copied into the game's
     Cache folder. The other places are only read.
 
@@ -403,12 +494,14 @@
                     has: name, file, GUID, size, generation, which demos need
                     it, and which other versions of it you do have.
     Where to look   the places above, how many versions each holds, and
-                    buttons to add or remove a folder. Press "Refresh
-                    packages" after you add maps to a folder.
+                    buttons to add or remove a folder, to search the whole
+                    PC, and "Don't use" for a UT folder you want left out.
+                    Press "Refresh packages" after you add maps to a folder.
     All packages    everything Killcam '99 knows about, with a search box.
 
   When something is missing
-    * Make clips and Find kills already look online by themselves, on UT
+    * Make clips and Find kills first look in every UT folder on this PC,
+      then online by themselves, on UT
       redirect servers, in the GitHub releases of mods whose authors
       publish there, in the archives on medor.no-ip.org, and on Unreal
       Archive (unrealarchive.org, the largest UT collection).
@@ -439,9 +532,15 @@
                       starts at (section 8).
   Length and output   clip length, file type, quality, and whether choppy
                       moments are recorded again (section 8).
-  Speed and sound     how many demos are searched at the same time (Auto
-                      suits most PCs; more uses more CPU), the search speed,
-                      and which sound device is recorded.
+  Speed and sound     how many demos are searched at the same time, the
+                      search speed, and which sound device is recorded.
+                      Auto works it out at the start of every run from
+                      what your PC has right then: one game per CPU core,
+                      two cores kept free, and only as many games as fit in
+                      the free memory (each takes what it took in the last
+                      searches, about 0.8 GB, and 1.5 GB stays free). The
+                      hint shows the numbers. During the run the next game
+                      only starts while there is still room for it.
   Folders             the demo, recordings and clips folders; deleting
                       temporary recordings to free space; and deleting all
                       demo scans to start over (section 5).
@@ -557,14 +656,18 @@
 
   Clips stutter or look low fps
     Killcam '99 checks every clip and records choppy moments again by itself
-    (section 5, "Choppy moments"). If many clips still come out "Choppy":
+    (section 5, "Choppy moments"). Clips made before 1.3.3 from demos with
+    InstaGibPlus 9 were often choppy for a reason that is fixed now (section
+    5, "Demos with InstaGibPlus 9"): press "Record choppy clips again" in
+    Clips. If many clips still come out "Choppy":
     * close games, browser videos and other heavy programs while recording;
     * make sure Help > system check shows ffmpeg 8.1 or newer (it records
       the game window directly, which is lighter than recording the screen);
     * a higher "Settle time after a jump" (Options > Length and output)
       helps when the stutter is at the very start of clips.
-    "The stutter is in the demo itself" cannot be fixed: the demo was
-    recorded with that lag.
+    Killcam '99 keeps Windows from slowing the game down while it runs
+    behind your windows (efficiency mode and the coarse timer Windows 11
+    gives hidden programs are switched off for the game).
 
   Too many clips
     Untick Multi Kill and Killing Spree under "What makes a clip", and let
@@ -581,6 +684,11 @@
     Make sure your player name is right, then use "Find kills in all demos
     again" (or start over with Options > Folders > "Delete all demo
     scans"). Only your own announcer calls count.
+
+  The job bar stands still while the work goes on
+    The Killcam '99 window opens as its own Edge window that keeps running
+    when the game covers it. If the bar says "no answer from Killcam '99",
+    the app itself is busy or was closed; it tries again by itself.
 
   A folder window did not appear
     It may have opened behind the Killcam '99 window. Look in the taskbar.

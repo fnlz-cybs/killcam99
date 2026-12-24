@@ -287,11 +287,12 @@ button.spinning svg{animation:sp .8s linear infinite}
   <div class="bar">
     <input class="search" id="dq" placeholder="Search map or file name" data-help="Type part of a map or file name to narrow the list.">
     <div class="seg" id="dfilter"></div>
+    <label class="chip" data-help="On: only your captures with at least this multi kill in the sequence are moments, here and for Make clips. Off: everything you chose in Options. The same switch is in Options, Clips."><input type="checkbox" id="d-cmo">Only captures with <select id="d-cmf" aria-label="Lowest multi kill in the capture sequence"></select> or higher</label>
     <div class="spacer"></div><span class="dim2" id="dcount"></span>
     <button class="small ghost" data-refresh="demos" data-help="Read the demo folder and the results again."><svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6"/></svg>Refresh</button>
   </div>
   <div class="selbar" id="dsel"><b id="dseln"></b>
-    <button class="primary small" id="sel-clips">Make clips</button><button class="small" id="sel-scan">Find kills again</button><button class="small" id="sel-remove" data-help="Take the selected demos off the list. The .dem files stay where they are.">Remove from list</button><button class="small" id="sel-putback" hidden data-help="Put the selected removed demos back on the list, so Make clips and Find kills include them again.">Put back</button>
+    <button class="primary small" id="sel-clips">Make clips</button><button class="small" id="sel-scan">Find kills again</button><button class="small" id="sel-remove" data-help="Take the selected demos off the list. The .dem files stay where they are.">Remove from list</button><button class="small" id="sel-unrecord" hidden data-help="Forget that the selected demos were recorded, for moments whose clip you deleted. They show as To record again; clips that still exist stay.">Mark as not recorded</button><button class="small" id="sel-putback" hidden data-help="Put the selected removed demos back on the list, so Make clips and Find kills include them again.">Put back</button>
     <div class="spacer"></div><button class="small ghost" id="sel-clear">Clear selection</button></div>
   <div class="selbar" id="msel"><b id="mseln"></b><span class="dim" id="mseldone"></span>
     <button class="primary small" id="msel-rec">Record these moments</button>
@@ -346,10 +347,10 @@ button.spinning svg{animation:sp .8s linear infinite}
   <div class="statgrid" id="cstats"></div>
   <div class="bar">
     <div class="seg" id="ccat"></div>
-    <select id="cstate" data-help="Which clips to show."><option value="open">Not rejected</option><option value="new">Not reviewed yet</option><option value="kept">Kept</option><option value="warn">With a warning</option><option value="rejected">Rejected</option><option value="all">Everything</option></select>
+    <select id="cstate" data-help="Which clips to show."><option value="open">Not rejected</option><option value="new">Not reviewed yet</option><option value="kept">Kept</option><option value="warn">With a warning</option><option value="choppy">Choppy</option><option value="rejected">Rejected</option><option value="all">Everything</option></select>
     <select id="csrc" data-help="Clips made from demos, from recordings, or both."><option value="all">From demos and recordings</option><option value="demo">From demos</option><option value="obs">From recordings</option></select>
     <div class="spacer"></div>
-    <button class="small danger" id="del-rejected" hidden data-help="Delete every rejected clip for good, to free disk space. They are not made again.">Delete rejected</button><button class="small" data-open="all_clips" data-help="Open the Clips folder: Demos, Recordings and Rejected are inside.">Open clips folder</button>
+    <button class="small" id="redo-choppy" hidden data-help="Record every choppy clip made from a demo again. Each new clip takes the old one's place.">Record choppy clips again</button><button class="small" id="forget-deleted" hidden data-help="Clips you deleted here are remembered, so their moments stay Recorded and are not made again. This forgets them: those moments show as To record again.">Forget deleted clips</button><button class="small danger" id="del-rejected" hidden data-help="Delete every rejected clip for good, to free disk space. They are not made again.">Delete rejected</button><button class="small" data-open="all_clips" data-help="Open the Clips folder: every clip is in it, rejected ones in Rejected.">Open clips folder</button>
     <button class="small ghost" data-refresh="clips" data-help="Look for new clips."><svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6"/></svg>Refresh</button>
   </div>
   <div class="grid" id="cgrid"></div>
@@ -367,18 +368,20 @@ button.spinning svg{animation:sp .8s linear infinite}
   <div class="client">
   <div class="statgrid" id="lstats"></div>
   <div class="page on" id="pk-missing">
-    <p class="lead">A demo only plays with the exact version (GUID) of every map, mod and texture the server used. These versions are in none of the places Killcam '99 looks. Search online, or add a folder that has them.</p>
+    <p class="lead">A demo only plays with the exact version (GUID) of every map, mod and texture the server used. These versions are in none of the places Killcam '99 looks, including <span id="lmiss-ut">the other UT folders on this PC</span>. Search the whole PC or online, or add a folder that has them.</p>
     <div class="bar"><button class="primary" id="go-fetch" data-help="Look on UT redirect servers, in the Wayback Machine and in mod releases. Only the exact version is kept.">Search online for all missing</button>
+      <button id="go-findut2" data-help="Look on every drive (also USB and backup drives) for Unreal Tournament folders, and take package versions from them. Only folder names are read; it can take a few minutes.">Search this PC</button>
       <button id="go-addsrc2" data-help="Add a folder that has these packages: another UT install, a map collection or a cache folder.">Add a folder that has them</button>
       <div class="spacer"></div><span class="dim2" id="lmiss-count"></span></div>
     <div class="tablewrap"><table><thead><tr><th>Package</th><th>Version (GUID)</th><th>Size</th><th title="Generation: how often the package was saved">Gen</th><th>Needed by</th><th>Other versions you have</th><th>Online</th><th></th></tr></thead>
       <tbody id="lmiss"><tr><td colspan="8" class="empty">Loading ...</td></tr></tbody></table></div>
   </div>
   <div class="page" id="pk-places">
-    <p class="lead">When a demo needs a package, Killcam '99 takes the exact version from the first place that has it and copies only that one into the game's Cache. These places are only read.</p>
+    <p class="lead">When a demo needs a package, Killcam '99 takes the exact version from the first place that has it and copies only that one into the game's Cache. These places are only read. Every Unreal Tournament folder on this PC counts: the one your copy came from (you keep playing there, so it has the newest mod versions), the ones on your Desktop, and the ones the whole-PC search found.</p>
     <div class="places" id="lplaces"></div>
     <div class="bar"><button class="primary" id="go-libbuild" data-help="Read every place again: new demos, new packages, folders that changed.">Refresh packages</button>
       <button id="go-addsrc" data-help="Another UT install, a map collection or a cache folder. It is only read.">Add a folder</button>
+      <button id="go-findut" data-help="Look on every drive (also USB and backup drives) for Unreal Tournament folders. Only folder names are read; it can take a few minutes. Killcam '99 also does this by itself once when a package is missing.">Search this PC for UT folders</button>
       <div class="spacer"></div><span class="dim2" id="lib-meta"></span></div>
   </div>
   <div class="page" id="pk-all">
@@ -416,6 +419,16 @@ button.spinning svg{animation:sp .8s linear infinite}
       <div class="row combo-row" data-kind="return" data-rest=", then you return your flag" data-hint="within the seconds on the right"><input type="checkbox" data-setting="return_on" id="s-ret"><label for="s-ret"><select class="combo-from" aria-label="Flag return combo starts at" data-help="The lowest multi kill that counts for this combo; every higher one counts too. Multi Kill and Mega Kill make many combo clips."></select><span class="ct"></span><span class="hint"></span></label><input type="number" min="1" max="120" data-setting="return_window"> s</div>
       <div class="row combo-row" data-kind="capture" data-rest=", then you capture" data-hint="within the seconds on the right"><input type="checkbox" data-setting="capture_on" id="s-cap"><label for="s-cap"><select class="combo-from" aria-label="Capture combo starts at" data-help="The lowest multi kill that counts for this combo; every higher one counts too. Multi Kill and Mega Kill make many combo clips."></select><span class="ct"></span><span class="hint"></span></label><input type="number" min="1" max="180" data-setting="capture_window"> s</div>
       <div class="row combo-row" data-kind="carrier" data-rest=" in which you kill the enemy flag carrier" data-hint=""><input type="checkbox" data-setting="carrier_kills" id="s-fc"><label for="s-fc"><select class="combo-from" aria-label="Flag carrier kill combo starts at" data-help="The lowest multi kill that counts for this combo; every higher one counts too. Multi Kill and Mega Kill make many combo clips."></select><span class="ct"></span><span class="hint"></span></label></div></div>
+    <div class="card"><h3>Captures with a multi kill</h3><p class="sub">Every capture of yours with at least this multi kill in the sequence: from a little before you take their flag until you score, however long the run is.</p>
+      <div class="row combo-row" data-kind="capmulti" data-rest=" in the sequence" data-hint=""><input type="checkbox" data-setting="capmulti_on" id="s-cm"><label for="s-cm"><select class="combo-from" aria-label="Capture sequence needs at least" data-help="The lowest multi kill that counts; every higher one counts too."></select><span class="ct"></span><span class="hint"></span></label></div>
+      <div class="row"><label>The sequence starts<span class="hint">seconds before you take the flag</span></label><input type="number" min="0" max="60" data-setting="capmulti_lead"> s</div>
+      <div class="row"><input type="checkbox" data-setting="capmulti_only" id="s-cmo"><label for="s-cmo">Search only for these captures<span class="hint">nothing else makes a clip while this is on; your other choices are kept</span></label></div></div>
+    <div class="card"><h3>Kill rush</h3><p class="sub">Many kills in a short time. The game starts its multi kill count over after a 3 second gap, so a rush like this can pass with only a Double Kill. Left out when another clip shows all of it; a clip that shows only a part is made longer.</p>
+      <div class="row"><input type="checkbox" data-setting="rush_on" id="s-rush"><label for="s-rush">Clip a rush of at least<span class="hint">fewer kills make many more clips</span></label><input type="number" min="4" max="30" data-setting="rush_kills"> kills</div>
+      <div class="row"><label>Within</label><input type="number" min="5" max="60" data-setting="rush_window"> s</div></div>
+    <div class="card"><h3>Capture runs</h3><p class="sub">Every capture of yours, from taking their flag to scoring, gets points for what happened on the way. A run with enough points is a clip, even without a big multi kill. Point to a moment on the Demos page to see its points.</p>
+      <div class="row"><input type="checkbox" data-setting="caprun_on" id="s-crun"><label for="s-crun">Clip capture runs with at least<span class="hint">7 is a good start; lower makes more clips</span></label><input type="number" min="1" max="30" step="0.5" data-setting="caprun_min"> points</div>
+      <p class="sub" style="margin-top:8px">Carrying the flag: 1 per 10 s (up to 4). Each kill with the flag: 1.5. Biggest multi kill on the way: 1 (Double) to 4 (Monster and up). A spree on the way: 1. You killed their flag carrier, or returned your own flag, shortly before: 2 each. Both flags out: 1. A full run from their base: 1. Taking it back after dropping it: 1 (up to 2).</p></div>
   </div></div>
   <div class="page" id="op-length"><div class="cards">
     <div class="card"><h3>Clip length</h3><p class="sub">Around the kill streak that leads to the call.</p>
@@ -510,7 +523,8 @@ const ICON={play:'<svg viewBox="0 0 24 24"><path d="m6 4 14 8-14 8z"/></svg>',fo
  box:'<svg viewBox="0 0 24 24"><path d="M21 8 12 3 3 8v8l9 5 9-5z"/><path d="m3 8 9 5 9-5M12 13v8"/></svg>',copy:'<svg viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/></svg>'};
 const ic=n=>{const s=document.createElement("span");s.style.display="contents";s.innerHTML=ICON[n];return s};
 const TOKHDR={"X-Killcam-Token":TOKEN};
-async function get(p){const r=await fetch(p,{headers:TOKHDR});return r.json()}
+async function get(p,ms=120000){const c=new AbortController(),t=setTimeout(()=>c.abort(),ms);
+ try{const r=await fetch(p,{headers:TOKHDR,signal:c.signal});return await r.json()}finally{clearTimeout(t)}}
 async function post(p,b={}){const r=await fetch(p,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({...b,token:TOKEN})});return r.json()}
 function toast(t,ms=2600,bad=false){const d=el("div",{class:bad?"bad":""},t);$("#toast").append(d);setTimeout(()=>d.remove(),ms)}
 const dur=s=>{if(s==null)return"?";s=Math.round(s);const h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;return h?`${h}:${String(m).padStart(2,"0")}:${String(x).padStart(2,"0")}`:`${m}:${String(x).padStart(2,"0")}`};
@@ -539,11 +553,14 @@ document.addEventListener("mouseover",e=>{const h=e.target.closest("[data-help]"
 document.addEventListener("focusin",e=>{const h=e.target.closest("[data-help]");if(h)setHelp(h.dataset.help)});
 
 // ---------------- state + health ----------------
-async function loadState(){S=await get("/api/state");document.body.classList.toggle("dev",!!S.settings.dev_mode);drawHealthBadge();drawBanner();drawBadges();drawGame();
+let SAVING=0,SETN=0;  // settings being saved; how many saves were sent
+async function loadState(){const n=SETN,s=await get("/api/state");if(S&&(SAVING||n!=SETN))s.settings=S.settings;S=s;document.body.classList.toggle("dev",!!S.settings.dev_mode);drawHealthBadge();drawBanner();drawBadges();drawGame();
  if(tab=="help")drawHealth();if(tab=="options")fillSettings();
  $("#demofolder").textContent=S.settings.demo_folder;$("#recfolder").textContent=S.settings.obs_folder;
  $("#s-demofolder").textContent=S.settings.demo_folder;$("#s-recfolder").textContent=S.settings.obs_folder;$("#s-outfolder").textContent=S.clips;
- $("#jobs-hint").textContent=`Auto = ${S.auto_jobs} on this PC (${S.cpu_threads} CPU threads); more uses more CPU`;
+ const manualJobs=+S.settings.scan_jobs||0;
+ $("#jobs-hint").textContent=`Auto = ${S.auto_jobs} now: ${S.auto_jobs_why||S.cpu_threads+" CPU threads"}. Worked out again at the start of every run; a game only starts when there is room for it.`
+  +(manualJobs>S.auto_jobs?` You chose ${manualJobs}: more than this PC carries right now, so some games wait for room (Auto is the better choice).`:"");
  $("#worksize").textContent=`${size(S.health.work_bytes)} of temporary recordings`;
  const sc=S.health.scans||{count:0,bytes:0};$("#scansize").textContent=sc.count?`${plural(sc.count,"saved scan")}, ${size(sc.bytes)}; every demo goes back to Not looked at`:"No demo has been searched yet";$("#delscans").disabled=!sc.count;
  $("#about").textContent=`${S.app.name} ${S.app.version}. Turns Unreal Tournament demos and recordings into kill clips.`}
@@ -598,7 +615,7 @@ async function runJob(kind,extra={},confirmText=null){
  if(confirmText){const ok=await confirmDlg(confirmText);if(!ok)return false}
  if(S&&S.settings.notify&&"Notification"in window&&Notification.permission=="default")Notification.requestPermission();
  const r=await post("/api/run",{kind,...extra});if(!r.ok){toast(r.error||"Could not start",4000,true);return false}
- jobId=r.id;logNext=0;$("#log").innerHTML="";poll(true);return true}
+ jobId=r.id;logNext=0;GEN++;$("#log").innerHTML="";poll(true);return true}
 function confirmDlg(c){return new Promise(res=>{const d=$("#dlg");d.innerHTML="";
  const okb=el("button",{class:c.danger?"danger":"primary",onclick:()=>done(true)},c.ok||"Start");
  d.append(el("div",{class:"titlebar"},c.title),el("div",{class:"dbody"},...c.lines.map(l=>el("p",{},l))),el("div",{class:"btns"},el("button",{onclick:()=>done(false)},"Cancel"),okb));
@@ -610,8 +627,13 @@ function confirmDlg(c){return new Promise(res=>{const d=$("#dlg");d.innerHTML=""
 function hud(big,small){toast(big+(small?" - "+small:""),5000)}
 function cls(l){return /PROBLEM|ERROR|failed|SAFETY STOP|Traceback/.test(l)?"e":/WARNING|CHECK|NOTE|skipped|NOT FOUND/.test(l)?"w":/clip\(s\) saved|Done|done|Finished|built\.|ready|Ready|linked to|FOUND/.test(l)?"g":/^\[\d\d:\d\d:\d\d\] ===|^> /.test(l)?"h":""}
 let CLOSED=false,HANDLED=null,SCANS_SEEN=0;
-async function poll(force){if(CLOSED)return;
- const j=await get("/api/job?since="+logNext);if(!j||!j.id){drawJob(null);return}
+let POLLING=false,AGAIN=false,LAST_OK=Date.now(),GEN=0;
+async function poll(force){if(CLOSED)return;if(POLLING){AGAIN=AGAIN||(force?"force":true);return}POLLING=true;
+ try{await poll1(force)}
+ catch(e){if(JOB&&JOB.state=="running")drawJob(JOB)}
+ finally{POLLING=false;if(AGAIN){const f=AGAIN=="force";AGAIN=false;poll(f)}}}
+async function poll1(force){const gen=GEN;
+ const j=await get("/api/job?since="+logNext,8000);if(gen!=GEN)return;LAST_OK=Date.now();if(!j||!j.id){drawJob(null);return}
  if(j.id!=jobId&&!force){jobId=j.id;logNext=0;$("#log").innerHTML="";return poll(true)}jobId=j.id;
  const log=$("#log"),atEnd=log.scrollTop+log.clientHeight>=log.scrollHeight-30;
  for(const l of j.lines)log.append(el("div",{class:cls(l)},l));while(log.childElementCount>4000)log.firstChild.remove();
@@ -624,8 +646,10 @@ async function poll(force){if(CLOSED)return;
 function drawJob(j){const box0=$("#job");box0.innerHTML="";wzJob(j);const box={append:(...k)=>box0.append(...k.filter(x=>x!=null&&x!==false))};
  if(!j)return;
  const took=(j.ended||Date.now()/1000)-j.started;
- if(j.state=="running"){const pr=el("div",{class:"prog"+(j.progress?"":" ind")},el("i",{style:j.progress?`width:${100*j.progress[0]/j.progress[1]}%`:""}));
-  box.append(el("div",{class:"spin"}),el("span",{class:"title"},j.title),el("span",{class:"step"},(j.progress?`${j.progress[0]} of ${j.progress[1]} - `:"")+j.step),
+ if(j.state=="running"){const pr=el("div",{class:"prog"+(j.progress?"":" ind")},el("i",{style:j.progress?`width:${100*(j.part??j.progress[0]/j.progress[1])}%`:""}));
+  const lost=Date.now()-LAST_OK>6000,quiet=!lost&&j.quiet>=90;
+  box.append(el("div",{class:"spin"}),el("span",{class:"title"},j.title),el("span",{class:"step"},(j.progress?`${j.progress[0]} of ${j.progress[1]} - `:"")+j.step
+   +(lost?` (no answer from Killcam '99 for ${dur((Date.now()-LAST_OK)/1000)}, trying again)`:quiet?` (no new message for ${dur(j.quiet)})`:"")),
   pr,el("span",{class:"dim2 mono"},dur(Date.now()/1000-j.started)),el("button",{class:"small danger",onclick:stopJob},ic("stop"),"Stop"))}
  else{const good=j.state=="done";box.append(el("span",{style:`color:${good?"var(--ok)":j.state=="stopped"?"var(--warn)":"var(--bad)"};display:contents`,html:good?ICON.check:ICON.x}),
   el("span",{class:"title"},j.title),el("span",{class:"step"},(good?"Done":j.state=="stopped"?"Stopped":"Stopped with a problem: open the console")+` after ${dur(took)}`+(j.new_clips?`, ${plural(j.new_clips,"new clip")}`:"")),
@@ -639,6 +663,9 @@ function finished(j){loadState();DEMOS=RECS=CLIPS=LIBD=null;refreshTab();
  if(S&&S.settings.notify&&"Notification"in window&&Notification.permission=="granted"&&j.kind!="watch")new Notification("Killcam '99: "+j.title,{body:(j.state=="done"?"Done":"Stopped")+(j.new_clips?`, ${plural(j.new_clips,"new clip")}`:"")});
  if(j.kind=="setup"&&j.state=="done"&&W.pending=="install"){W.pending=null;runJob("install")}}
 setInterval(()=>poll(false),900);
+// back in view (the game covered the window, or it was minimised): catch up at once
+document.addEventListener("visibilitychange",()=>{if(!document.hidden)poll(true)});
+window.addEventListener("focus",()=>poll(true));
 function toggleConsole(){$("#console").classList.toggle("open");const l=$("#log");l.scrollTop=l.scrollHeight}
 $("#conbtn").onclick=toggleConsole;$("#conclose").onclick=toggleConsole;
 document.addEventListener("keydown",e=>{if(e.ctrlKey||e.altKey||e.metaKey||$$(".modal.on").length)return;
@@ -651,7 +678,10 @@ document.addEventListener("keydown",e=>{if(e.ctrlKey||e.altKey||e.metaKey||$$(".
 const DSTAT={new:["Not looked at","pill blue"],incomplete:["Look again","pill bad"],nothing:["No moments","pill"],todo:["To record","pill todo"],partly:["Partly recorded","pill todo"],done:["Recorded","pill ok"]};
 const LOADED={};function stamp_(k){LOADED[k]=Date.now()}
 let demosReq=0;  // only the newest answer is drawn (an older, slower one must not overwrite it)
-async function loadDemos(){const n=++demosReq,d=await get("/api/demos");if(n!=demosReq)return;DEMOS=d;stamp_("demos");drawDemos();if(d.maps_pending)setTimeout(()=>{if(tab=="demos")loadDemos()},6000)}
+let DEMOS_BUSY=null,DEMOS_NEXT=null;
+function loadDemos(){if(DEMOS_BUSY){if(!DEMOS_NEXT)DEMOS_NEXT=DEMOS_BUSY.catch(()=>{}).then(()=>{DEMOS_NEXT=null;return loadDemos()});return DEMOS_NEXT}
+ DEMOS_BUSY=loadDemos1().finally(()=>{DEMOS_BUSY=null});return DEMOS_BUSY}
+async function loadDemos1(){const n=++demosReq,d=await get("/api/demos",60000);if(n!=demosReq)return;DEMOS=d;stamp_("demos");drawDemos();if(d.maps_pending)setTimeout(()=>{if(tab=="demos")loadDemos()},6000)}
 function demoFilters(){const c={all:0,new:0,todo:0,done:0,nothing:0,miss:0,removed:0};for(const x of DEMOS.demos){if(x.removed){c.removed++;continue}c.all++;if(x.missing)c.miss++;if(x.status=="new"||x.status=="incomplete")c.new++;else if(x.status=="todo"||x.status=="partly")c.todo++;else if(x.status=="done")c.done++;else c.nothing++}
  c.changed=DEMOS.demos.filter(x=>x.compare&&!x.removed).length;if(dfilt=="changed"&&!c.changed)dfilt="all";
  const f=$("#dfilter");f.innerHTML="";for(const[k,l]of[["all","All"],["new","Not looked at"],["todo","To record"],["done","Recorded"],["nothing","No moments"],["changed","Changed"],["miss","Packages missing"],["removed","Removed"]])
@@ -660,7 +690,11 @@ function demoFilters(){const c={all:0,new:0,todo:0,done:0,nothing:0,miss:0,remov
  $("#wt-demos").textContent=`- ${plural(c.all,"demo")}`;
  $("#clips-meta").textContent=neu||todo?`${neu} not looked at yet, ${todo} with moments still to record.`:"Everything is recorded. Demos you add to the folder show up here.";
  $("#scan-meta").textContent=neu?`${plural(neu,"demo")} not looked at yet.`:"Every demo has been looked at.";return c}
-function drawDemos(){if(!DEMOS)return;const tb=$("#dbody");tb.innerHTML="";
+// "Only captures with ..." on the Demos page: the same settings as Options, Clips
+function drawCapOnly(){if(!S)return;const c=$("#d-cmo"),s=$("#d-cmf");if(!s.options.length)for(const t of S.combo_kills)s.append(el("option",{value:t.key},t.label));
+ c.checked=!!(S.settings.capmulti_on&&S.settings.capmulti_only);s.value=S.settings.capmulti_from;
+ c.onchange=()=>saveSettings(c.checked?{capmulti_on:true,capmulti_only:true}:{capmulti_only:false});s.onchange=()=>saveSettings({capmulti_from:s.value})}
+function drawDemos(){drawCapOnly();if(!DEMOS)return;const tb=$("#dbody");tb.innerHTML="";
  if(DEMOS.error){tb.append(el("tr",{},el("td",{colspan:7,class:"empty"},DEMOS.error)));return}demoFilters();drawCompare();
  const q=$("#dq").value.toLowerCase();if(dfilt=="removed"&&!DEMOS.demos.some(x=>x.removed))dfilt="all";
  let rows=DEMOS.demos.filter(x=>(!q||(x.name+" "+x.map).toLowerCase().includes(q))&&(dfilt=="removed"?x.removed:!x.removed)&&
@@ -673,7 +707,7 @@ function drawDemos(){if(!DEMOS)return;const tb=$("#dbody");tb.innerHTML="";
   const chips=x.moments.map(m=>{const k=x.path+"|"+m.t,on=MSEL.has(k);
    const eye=el("span",{class:"eye",title:"Watch this moment in the game",html:ICON.eye,onclick:e=>{e.stopPropagation();runJob("watch",{demo:x.path,at:m.t})}});
    const cmp=m.new?" New since the comparison started.":m.was?` Was: ${m.was.join(" + ")}.`:"";
-   return[m.t,el("span",{class:"mom"+(m.done?" done":"")+(on?" picked":"")+(m.new?" isnew":""),"data-help":`${m.labels.join(" + ")} at ${dur(m.t)} (${dur(m.a)} to ${dur(m.b)}). `+(m.done?"Already recorded; pick it to record it again.":"Click to pick it for recording.")+cmp,
+   return[m.t,el("span",{class:"mom"+(m.done?" done":"")+(on?" picked":"")+(m.new?" isnew":""),"data-help":`${m.labels.join(" + ")} at ${dur(m.t)} (${dur(m.a)} to ${dur(m.b)}). `+(m.why?m.why.join(". ")+". ":"")+(m.done?"Already recorded; pick it to record it again.":"Click to pick it for recording.")+cmp,
     onclick:()=>{on?MSEL.delete(k):MSEL.set(k,{path:x.path,t:m.t,done:m.done});drawDemos()}},
     el("span",{class:"pk"},on?"✓":""),el("span",{class:"t"},dur(m.t)),el("b",{},m.labels.join(" + ")),m.done?el("span",{class:"ok"},"✓"):null,
     m.new?el("span",{class:"newtag"},"NEW"):null,m.was?el("span",{class:"was"},"was: "+m.was.join(" + ")):null,eye)]});
@@ -707,6 +741,8 @@ async function closeCompare(action){const r=await post("/api/compare",{action});
 function selRemoved(){const byPath=new Map(((DEMOS&&DEMOS.demos)||[]).map(x=>[x.path,x]));return[...sel].filter(p=>(byPath.get(p)||{}).removed)}
 function drawSel(){const n=sel.size;$("#dsel").classList.toggle("on",n>0);$("#dseln").textContent=`${plural(n,"demo")} selected`;
  const gone=selRemoved().length;$("#sel-putback").hidden=!gone;$("#sel-putback").textContent=gone==n?"Put back":`Put back ${gone}`;
+ const rec=[...sel].filter(p=>{const x=((DEMOS&&DEMOS.demos)||[]).find(d=>d.path==p);return x&&(x.status=="done"||x.status=="partly")}).length;
+ $("#sel-unrecord").hidden=!rec;$("#sel-unrecord").textContent=rec==n?"Mark as not recorded":`Mark ${rec} as not recorded`;
  $("#sel-remove").hidden=gone==n;$("#sel-remove").textContent=gone?`Remove ${n-gone} from list`:"Remove from list";
  const ms=[...MSEL.values()],nd=new Set(ms.map(m=>m.path)).size,done=ms.filter(m=>m.done).length;$("#msel").classList.toggle("on",ms.length>0);
  $("#mseln").textContent=`${plural(ms.length,"moment")} picked in ${plural(nd,"demo")}`;$("#mseldone").textContent=done?`(${done} already recorded: recorded again)`:""}
@@ -721,6 +757,14 @@ $("#dq").oninput=drawDemos;$("#sel-clear").onclick=()=>{sel.clear();drawDemos()}
 $("#sel-clips").onclick=()=>runJob("clips",{demos:[...sel]},{title:`Make clips from ${plural(sel.size,"demo")}?`,lines:["Demos not looked at yet are played fast first to find the kills. Then only the moments worth a clip are recorded.","Every sound your PC plays while recording ends up in the clips."],ok:"Make clips"});
 $("#sel-scan").onclick=()=>runJob("scan",{demos:[...sel]});
 $("#sel-remove").onclick=()=>{const gone=new Set(selRemoved());removeDemos([...sel].filter(p=>!gone.has(p)).map(p=>p.split(/[\\/]/).pop()))};
+$("#sel-unrecord").onclick=()=>forgetRecorded([...sel].map(p=>p.split(/[\\/]/).pop()));
+async function forgetRecorded(names){const all=names==null;
+ const ok=await confirmDlg({title:all?"Forget every deleted clip?":`Mark ${plural(names.length,"demo")} as not recorded?`,
+  lines:[all?"Clips you deleted are remembered so they are not made again. After this, their moments show as To record again.":"Moments whose clip you deleted show as To record again, so Make clips records them.",
+   "Clips that still exist (also rejected ones) are not touched and stay recorded. No files are deleted."],ok:all?"Forget them":"Mark as not recorded"});
+ if(!ok)return;const r=await post("/api/forget-recorded",all?{}:{names});if(!r.ok){toast(r.error||"That did not work",4000,true);return}
+ toast(r.clips||r.lines?`Done: ${plural(r.clips,"deleted clip")} forgotten. Those moments can be recorded again.`:"Nothing to forget: these demos have no deleted clips.",4000);
+ if(!all){sel.clear()}LIBD=null;await loadDemos();if(CLIPS)await loadClips()}
 $("#sel-putback").onclick=()=>removeDemos(selRemoved().map(p=>p.split(/[\\/]/).pop()),true);
 async function removeDemos(names,putBack=false){const r=await post("/api/demo-remove",{names,put_back:putBack});if(!r.ok){toast(r.error,4000,true);return}
  for(const p of[...sel])if(names.includes(p.split(/[\\/]/).pop()))sel.delete(p);  // they leave this view either way
@@ -735,7 +779,7 @@ $("#go-rescan").onclick=()=>{const n=DEMOS?DEMOS.demos.length:0,secs=DEMOS?DEMOS
  `About ${Math.max(1,Math.round(secs/(speed*jobs)/60))} min (${jobs} at a time). Nothing is recorded; your clips stay.`],ok:"Find kills again"})};
 
 // ---------------- packages of one demo ----------------
-const STATUS={game:["In the game","pill ok"],base:["Base pack","pill ok"],folder:["Your folder","pill ok"],download:["Found online","pill ok"],missing:["Missing","pill bad"],optional:["Optional, missing","pill"]};
+const STATUS={game:["In the game","pill ok"],base:["Base pack","pill ok"],folder:["Your folder","pill ok"],download:["Found online","pill ok"],install:["Other UT folder","pill ok"],missing:["Missing","pill bad"],optional:["Optional, missing","pill"]};
 function ago(t){if(!t)return"never";const d=(Date.now()/1000-t)/86400;return d<1?"today":d<2?"yesterday":`${Math.round(d)} days ago`}
 async function openPkgs(x){const m=$("#pmodal"),d=$("#pdlg");d.innerHTML="";
  d.append(el("div",{class:"titlebar"},"Packages",el("span",{class:"count"},"- "+x.name)),el("div",{class:"dbody"},el("p",{},"Loading ...")));m.classList.add("on");
@@ -809,18 +853,21 @@ function drawClips(){if(!CLIPS)return;const items=CLIPS.items;const g=$("#cgrid"
  st.append(tile(tot,"clips"),tile(items.filter(x=>x.status=="new").length,"not reviewed yet"),tile(items.filter(x=>x.status=="kept").length,"kept"),tile(items.filter(x=>x.status=="rejected").length,"rejected"));
  const onDisk=items.reduce((n,x)=>n+(x.size||0),0),rej=items.filter(x=>x.status=="rejected"),rejSize=rej.reduce((n,x)=>n+(x.size||0),0);
  st.append(tile(size(onDisk),"on disk"));
+ const chop=items.filter(x=>x.choppy&&x.source=="demo"&&x.status!="rejected"),rc=$("#redo-choppy");rc.hidden=!chop.length;rc.textContent=`Record choppy clips again (${chop.length})`;
+ const fd=$("#forget-deleted");fd.hidden=!CLIPS.forgettable;fd.textContent=`Forget deleted clips (${CLIPS.forgettable||0})`;
  const dr=$("#del-rejected");dr.hidden=!rej.length;dr.textContent=`Delete rejected (${rej.length}, ${size(rejSize)})`;
  $("#wt-clips").textContent=`- ${plural(tot,"clip")}`;
  const cc=$("#ccat");cc.innerHTML="";for(const c of["All",...Object.keys(cats).sort()])cc.append(el("button",{class:ccat==c?"on":"",onclick:()=>{ccat=c;drawClips()}},c,el("span",{class:"n"},c=="All"?tot:cats[c])));
  const sv=$("#cstate").value,src=$("#csrc").value;
- const list=items.filter(x=>(ccat=="All"||x.category==ccat)&&(src=="all"||x.source==src)&&(sv=="all"||(sv=="open"&&x.status!="rejected")||(sv=="warn"&&x.warn&&x.status!="rejected")||x.status==sv)).sort((a,b)=>b.created-a.created);
+ const list=items.filter(x=>(ccat=="All"||x.category==ccat)&&(src=="all"||x.source==src)&&(sv=="all"||(sv=="open"&&x.status!="rejected")||(sv=="warn"&&x.warn&&x.status!="rejected")||(sv=="choppy"&&x.choppy&&x.status!="rejected")||x.status==sv)).sort((a,b)=>b.created-a.created);
  if(!list.length){g.append(el("div",{class:"empty",style:"grid-column:1/-1"},items.length?"No clips match these filters.":"No clips yet. Make some in Demos or Recordings."));return}
  for(const x of list){const card=el("div",{class:"clip "+(x.status||"")});
   const v=x.playable?el("video",{controls:true,preload:"metadata",src:"/media/"+x.id+"?t="+TOKEN}):el("div",{class:"noplay"},el("button",{onclick:()=>post("/api/clip-open",{id:x.id,play:true})},ic("play"),"Play in your video player"));
-  const b=el("div",{class:"b"},el("div",{class:"cat"},x.category),el("div",{class:"t"},(x.labels||[]).join(" + "),x.choppy?el("span",{class:"pill bad",style:"margin-left:6px","data-help":"This moment stuttered in every recording; the smoothest one is kept. See the line below."},"Choppy"):null),el("div",{class:"m"},`${x.origin} at ${x.stamp}`),x.check?el("div",{class:x.warn?"w":"q"},x.check):null);
+  const b=el("div",{class:"b"},el("div",{class:"cat"},x.category),el("div",{class:"t"},(x.labels||[]).join(" + "),x.choppy?el("span",{class:"pill bad",style:"margin-left:6px","data-help":"This moment stuttered in every recording; the smoothest one is kept. See the line below; Record again records it once more."},"Choppy"):null),el("div",{class:"m"},`${x.origin} at ${x.stamp}`),x.check?el("div",{class:x.warn?"w":"q"},x.check):null);
   const set=s=>post("/api/clip-status",{id:x.id,status:s}).then(r=>{if(r.ok){x.status=r.status;drawClips();loadState()}else toast(r.error,4000,true)});
   const a=el("div",{class:"a"},el("button",{class:"small",onclick:()=>set("kept")},ic("check"),x.status=="kept"?"Kept":"Keep"),
    el("button",{class:"small",onclick:()=>set(x.status=="rejected"?"new":"rejected")},ic("x"),x.status=="rejected"?"Restore":"Reject"),
+   x.source=="demo"?el("button",{class:"small ghost","data-help":"Record this moment again from its demo. The new clip takes this one's place.",onclick:()=>rerecord([x])},"Record again"):null,
    el("button",{class:"small ghost","data-help":"Show in Explorer.",onclick:()=>post("/api/clip-open",{id:x.id,play:false})},ic("folder")),
    el("button",{class:"small ghost danger","data-help":"Delete this clip for good, to free disk space. It is not made again.",onclick:()=>deleteClips([x])},ic("trash")));
   card.append(v,b,a);g.append(card)}}
@@ -834,6 +881,12 @@ async function deleteClips(list){if(!list.length)return;const bytes=list.reduce(
  if(!r.ok){toast(r.error||"Could not delete",5000,true);return}
  toast(`${plural(r.deleted,"clip")} deleted, ${size(r.freed)} freed`+(r.problems&&r.problems.length?`. Not deleted: ${r.problems.join(", ")}`:""),5000,!!(r.problems&&r.problems.length));
  await loadClips();loadState();DEMOS=RECS=null}
+function rerecord(list,choppy=false){const one=list.length==1;
+ return runJob("rerecord",choppy?{choppy:true}:{ids:list.map(x=>x.id)},{title:one?"Record this clip again?":`Record ${plural(list.length,"clip")} again?`,
+  lines:[one?`${(list[0].labels||[]).join(" + ")} is recorded again from ${list[0].origin}.`:`Each one is recorded again from its demo (${plural(new Set(list.map(x=>x.origin)).size,"demo")}).`,
+   "The new clip takes the old one's place. If it still stutters, the moment is recorded once more at the end and the smoothest recording is kept."],ok:"Record again"})}
+$("#redo-choppy").onclick=()=>rerecord(CLIPS.items.filter(x=>x.choppy&&x.source=="demo"&&x.status!="rejected"),true);
+$("#forget-deleted").onclick=()=>forgetRecorded(null);
 $("#del-rejected").onclick=()=>deleteClips(CLIPS.items.filter(x=>x.status=="rejected"));
 $("#cstate").onchange=drawClips;$("#csrc").onchange=drawClips;
 
@@ -861,11 +914,15 @@ function drawLib(){if(!LIBD)return;const s=LIBD.summary;
   el("td",{class:"dim",style:"font-size:12px"},m.online?`${ago(m.online.checked)}: ${m.online.found?"found":"not found"}`:"not yet"),
   el("td",{},el("button",{class:"small",onclick:()=>runJob("library_fetch",{guids:[m.guid]})},"Search online"))));
  // places
- const pl=$("#lplaces");pl.innerHTML="";const roots=LIBD.roots||[];const KL={game:"Game folder",base:"Base pack (comes with Killcam '99)",folder:"Your folder",download:"Found online"};
+ const pl=$("#lplaces");pl.innerHTML="";const roots=LIBD.roots||[];const KL={game:"Game folder",base:"Base pack (comes with Killcam '99)",folder:"Your folder",download:"Found online",install:"Other UT folder"};
  if(!roots.length)pl.append(el("p",{class:"dim"},"Nothing yet: press Refresh packages."));
  roots.forEach((r,i)=>pl.append(el("div",{class:"place"},el("span",{class:"no"},i+1),el("div",{class:"what"},el("b",{},KL[r.kind]||r.kind),el("span",{class:"mono",title:r.path},r.path)),
   el("span",{class:"cnt"},r.versions!=null?plural(r.versions,"version"):""),
-  r.kind=="folder"?el("button",{class:"small ghost",onclick:()=>removeSource(r.path)},"Remove"):null)));
+  r.kind=="folder"?el("button",{class:"small ghost",onclick:()=>removeSource(r.path)},"Remove"):
+  r.kind=="install"?el("button",{class:"small ghost",title:r.why?"Found: "+r.why:"",onclick:()=>ignoreInstall(r.path,true)},"Don't use"):null)));
+ const UI=LIBD.installs||{};for(const x of UI.ignored||[])pl.append(el("div",{class:"place"},el("span",{class:"no"},"-"),el("div",{class:"what"},el("b",{},"Other UT folder (not used)"),el("span",{class:"mono"},x.path)),el("button",{class:"small ghost",onclick:()=>ignoreInstall(x.path,false)},"Use again")));
+ const nUT=roots.filter(r=>r.kind=="install").length;$("#lmiss-ut").textContent=plural(nUT,"other UT folder")+" on this PC";
+ $("#go-findut").title=UI.scanned_at?`Last searched ${ago(UI.scanned_at)}: ${plural(UI.found||0,"UT folder")} found`:"The whole PC was not searched yet";
  const src=S?S.settings.library_sources||[]:[];for(const f of src)if(!roots.some(r=>r.path==f))pl.append(el("div",{class:"place"},el("span",{class:"no"},"+"),el("div",{class:"what"},el("b",{},"Your folder (not read yet)"),el("span",{class:"mono"},f)),el("button",{class:"small ghost",onclick:()=>removeSource(f)},"Remove")));
  // all
  const tf=$("#ltype");tf.innerHTML="";for(const[k,l]of TYPES)tf.append(el("button",{class:ltype==k?"on":"",onclick:()=>{ltype=k;drawLib()}},l));
@@ -884,8 +941,11 @@ $("#go-libbuild").onclick=()=>runJob("library_build");
 $("#go-fetch").onclick=()=>runJob("library_fetch",{},{title:`Search online for ${plural(LIBD.missing.length,"missing version")}?`,lines:["Killcam '99 looks on UT redirect servers, in every copy the Wayback Machine archived, and in the releases of known mods. Only the exact version (same GUID) is kept.","This can take several minutes."],ok:"Search online"});
 async function addSource(){toast("A folder window opened (it may be behind this one).",4000);const r=await post("/api/pick-folder",{which:"libsrc"});
  if(r.ok){await loadState();toast("Folder added. Reading it now ...");runJob("library_build")}}
+async function ignoreInstall(f,off){const cur=(S.settings.ignored_installs||[]).filter(x=>x!=f);if(off)cur.push(f);
+ const r=await post("/api/settings",{values:{ignored_installs:cur}});S.settings=r.settings;toast(off?"Killcam '99 no longer takes packages from that folder.":"Folder used again.",3000);runJob("library_build")}
+function findUT(){runJob("library_find_installs",{},{title:"Search this PC for UT folders?",lines:["Killcam '99 looks on every drive (also USB and backup drives) for Unreal Tournament folders and takes exact package versions from them. They are only read.","This can take a few minutes."],ok:"Search"})}
 async function removeSource(f){const r=await post("/api/settings",{values:{library_sources:(S.settings.library_sources||[]).filter(x=>x!=f)}});S.settings=r.settings;toast("Folder removed. Refresh packages to update the list.",3500);drawLib()}
-$("#go-addsrc").onclick=addSource;$("#go-addsrc2").onclick=addSource;
+$("#go-addsrc").onclick=addSource;$("#go-addsrc2").onclick=addSource;$("#go-findut").onclick=findUT;$("#go-findut2").onclick=findUT;
 
 // ---------------- options ----------------
 let audioLoaded=false;
@@ -911,9 +971,9 @@ async function loadAudio(refresh){audioLoaded=true;const s=$("#audiodev");const 
  if(cur&&!r.devices.includes(cur))s.append(el("option",{value:cur},cur+" (not found now)"));s.value=cur;if(refresh)toast(plural(r.devices.length,"sound device")+" found")}
 $("#audiorefresh").onclick=()=>loadAudio(true);
 // several values go in one request: the server saves each request as a whole (read, change, write)
-let saveT=null;async function saveSettings(vals){Object.assign(S.settings,vals);const r=await post("/api/settings",{values:vals});if(r.ok){S.settings=r.settings;clearTimeout(saveT);saveT=setTimeout(()=>toast("Saved"),250);
+let saveT=null;async function saveSettings(vals){Object.assign(S.settings,vals);SAVING++;SETN++;let r;try{r=await post("/api/settings",{values:vals})}finally{SAVING--}if(r.ok){if(!SAVING)S.settings=r.settings;clearTimeout(saveT);saveT=setTimeout(()=>toast("Saved"),250);
  const ks=Object.keys(vals);if(ks.includes("dev_mode"))document.body.classList.toggle("dev",!!vals.dev_mode);
- if(ks.some(k=>["triggers","return_from","capture_from","carrier_from","return_on","return_window","capture_on","capture_window","carrier_kills","part_before","part_after"].includes(k))){DEMOS=null;if(tab=="demos")loadDemos()}}}
+ if(ks.some(k=>["triggers","return_from","capture_from","carrier_from","return_on","return_window","capture_on","capture_window","carrier_kills","caprun_on","caprun_min","capmulti_on","capmulti_from","capmulti_lead","capmulti_only","rush_on","rush_kills","rush_window","part_before","part_after"].includes(k))){DEMOS=null;if(tab=="demos")loadDemos()}}}
 function saveSetting(k,v){return saveSettings({[k]:v})}
 $$("[data-setting]").forEach(i=>i.onchange=()=>saveSetting(i.dataset.setting,i.type=="checkbox"?i.checked:i.value));
 $("#reset").onclick=async()=>{if(await confirmDlg({title:"Back to the standard options?",lines:["Your folders and game setup are kept."],ok:"Reset",danger:true})){const r=await post("/api/reset-settings");S.settings=r.settings;fillSettings();toast("Options reset")}};
@@ -1004,7 +1064,7 @@ async function startSetup(){await post("/api/setup-save",{demo_folder:W.demo,obs
  W.pending=W.needff?"install":null;W.started=true;const ok=await runJob("setup",{ut:W.ut,mode:W.mode});if(!ok){W.started=false}drawWizard()}
 function wzJob(j){const box=document.getElementById("wz-job");if(!box||!W.started)return;box.innerHTML="";if(!j)return;
  if(j.state=="running")box.append(el("div",{class:"bar"},el("div",{class:"spin"}),el("b",{},j.title),el("span",{class:"dim"},j.step)),
-  el("div",{class:"prog"+(j.progress?"":" ind"),style:"width:100%"},el("i",{style:j.progress?`width:${100*j.progress[0]/j.progress[1]}%`:""})));
+  el("div",{class:"prog"+(j.progress?"":" ind"),style:"width:100%"},el("i",{style:j.progress?`width:${100*(j.part??j.progress[0]/j.progress[1])}%`:""})));
  else if(j.state=="done"&&(j.kind=="install"||(j.kind=="setup"&&!W.pending))){const h=$("#wdlg h4");if(h)h.textContent="All set";box.append(el("div",{class:"verdict"},"Done. Killcam '99 is ready: open Demos and press Make clips."));
   const b=$("#wdlg .btns");b.innerHTML="";b.append(el("button",{class:"primary",onclick:()=>{closeWizard();W.started=false;show("demos");loadState()}},"Open Demos"));b.lastChild.focus()}
  else if(j.state!="running"&&j.state!="done"){box.append(el("div",{class:"verdict bad"},"The setup stopped with a problem. Press ` to read the console, then try again."));W.started=false;
