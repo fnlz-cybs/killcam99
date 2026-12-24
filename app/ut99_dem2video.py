@@ -106,8 +106,11 @@ SAY_LOCK = threading.RLock()
 WIN_LOCK = threading.Lock()  # window juggling (find, move, give focus back) one instance at a time
 
 
+_TL = threading.local()   # per thread: say() prefix, low-priority child processes
+
+
 def say(msg: str) -> None:
-    line = f"[{dt.datetime.now():%H:%M:%S}] {msg}"
+    line = f"[{dt.datetime.now():%H:%M:%S}] {getattr(_TL, 'prefix', '')}{msg}"
     with SAY_LOCK:  # parallel scans: one line at a time
         print(line, flush=True)
         if LOG_PATH:
@@ -116,6 +119,44 @@ def say(msg: str) -> None:
                     f.write(line + "\n")
             except OSError:
                 pass
+
+
+_POPEN_INIT = subprocess.Popen.__init__
+
+
+def _popen_init(self, *a, **kw):
+    # cutting and checking the previous demo's clips (finisher thread) while the next one records:
+    # those ffmpeg runs get below-normal priority, so the game and its capture keep the CPU first
+    if IS_WINDOWS and getattr(_TL, "low", False):
+        kw["creationflags"] = kw.get("creationflags", 0) | 0x00004000  # BELOW_NORMAL_PRIORITY_CLASS
+    _POPEN_INIT(self, *a, **kw)
+
+
+subprocess.Popen.__init__ = _popen_init
+
+
+def finisher(args):
+    """One background worker that cuts and checks a recorded demo's clips while UT already
+    records the next demo (that took ~6 s per clip plus ~7 s per demo, all of it waiting)."""
+    if getattr(args, "_finisher", None) is None:
+        from concurrent.futures import ThreadPoolExecutor
+        args._finisher = ThreadPoolExecutor(max_workers=1, thread_name_prefix="finish")
+        args._finishing = []
+    return args._finisher
+
+
+def wait_finishing(args, why: str = "") -> None:
+    """Wait for the clips still being cut and checked (before anything that needs their results)."""
+    jobs = [f for f in getattr(args, "_finishing", []) if not f.done()]
+    if jobs:
+        say(f"  waiting for the last {len(jobs)} demo(s) to be cut and checked" + (f" ({why})" if why else ""))
+    for f in getattr(args, "_finishing", []):
+        try:
+            f.result()
+        except Exception as e:
+            say(f"  ERROR while cutting clips: {type(e).__name__}: {e}")
+    if getattr(args, "_finishing", None) is not None:
+        args._finishing = []
 
 
 def fmt_dur(sec: float | None) -> str:
@@ -329,50 +370,163 @@ def candidate_filenames(req: dict) -> list[str]:
     return [pkg + e for e in (".u", ".utx", ".uax", ".umx", ".unr")]
 
 
-class Install:
-    """Packages one UT folder can provide: its Cache (by GUID) and its package folders."""
+def ut_ini_layout(root: Path) -> tuple[list[Path], list[Path]]:
+    """(cache folders, package folders) a UT folder's own UnrealTournament.ini names in [Core.System]
+    (CachePath=..., Paths=../Maps/*.unr). Players and mods add folders there (../MyMaps, ...)."""
+    caches: list[Path] = []
+    dirs: list[Path] = []
+    for sub in ("System64", "System"):
+        sysd = root / sub
+        ini = sysd / "UnrealTournament.ini"
+        if not ini.is_file():
+            continue
+        sec = None
+        try:
+            text = ini.read_text(encoding="latin-1", errors="replace")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            s = re.match(r"\s*\[(.+)\]\s*$", line)
+            if s:
+                sec = s.group(1).strip().lower()
+                continue
+            if sec != "core.system":
+                continue
+            m = re.match(r"\s*(CachePath|Paths(?:\[\d+\])?)\s*=\s*(.+?)\s*$", line, re.I)
+            if not m:
+                continue
+            val = m.group(2).strip().strip('"').replace("\\", "/")
+            if m.group(1).lower() == "cachepath":
+                caches.append(Path(os.path.normpath(sysd / val)))
+            else:
+                folder = val.rsplit("/", 1)[0] if "/" in val else "."
+                dirs.append(Path(os.path.normpath(sysd / folder)))
+    return caches, dirs
 
-    def __init__(self, root: Path) -> None:
+
+class Install:
+    """Packages one UT folder (or a loose folder of packages) can provide: every cache folder the
+    game uses (by GUID, also .uxx files whose cache.ini line got lost), its package folders (the
+    defaults plus the Paths= of its own UnrealTournament.ini) and .uz files. Read lazily: a run can
+    have many donor folders and most are never needed."""
+
+    def __init__(self, root: Path, label: str = "") -> None:
         self.root = root
-        self.cache_dir = root / "Cache"
+        self.label = label or root.name
+        caches, _dirs = ut_ini_layout(root)
+        # where this game itself reads (and Killcam '99 adds) cached packages
+        self.cache_dir = next((c for c in caches if c.is_dir()), root / "Cache")
+        self._loaded = False
         self.cache: dict[str, str] = {}
-        ci = self.cache_dir / "cache.ini"
-        if ci.exists():
-            for line in ci.read_text(encoding="latin-1", errors="replace").splitlines():
+        self._cache_where: dict[str, Path] = {}
+        self._cache_dirs: list[Path] = []
+        self._files: dict[str, list[Path]] = {}
+        self._uz: dict[str, list[Path]] = {}
+        self._guid_memo: dict[Path, str | None] = {}
+
+    @property
+    def files(self) -> dict[str, list[Path]]:
+        self._load()
+        return self._files
+
+    def _add_file(self, p: Path) -> None:
+        low = p.name.lower()
+        if p.suffix.lower() in PKG_EXTS:
+            self._files.setdefault(p.stem.lower(), []).append(p)
+        elif low.endswith(".uz") and Path(p.stem).suffix.lower() in PKG_EXTS:  # Name.u.uz (redirect format)
+            self._uz.setdefault(Path(p.stem).stem.lower(), []).append(p)
+
+    def _load(self) -> None:
+        if self._loaded:
+            return
+        self._loaded = True
+        root = self.root
+        caches, dirs = ut_ini_layout(root)
+        cache_dirs = [c for c in [*caches, root / "Cache", *sorted(root.glob("Cache*"))] if c.is_dir()]
+        seen: set[str] = set()
+        for cd in cache_dirs:
+            k = str(cd).lower()
+            if k in seen:
+                continue
+            seen.add(k)
+            self._cache_dirs.append(cd)
+            ci = cd / "cache.ini"
+            if not ci.exists():
+                continue
+            try:
+                lines = ci.read_text(encoding="latin-1", errors="replace").splitlines()
+            except OSError:
+                continue
+            for line in lines:
                 m = re.match(r"\s*([0-9A-Fa-f]{32})\s*=\s*(.+?)\s*$", line)
-                if m and (self.cache_dir / f"{m.group(1).upper()}.uxx").exists():
-                    self.cache[m.group(1).upper()] = m.group(2)
-        self.files: dict[str, list[Path]] = {}
-        if (root / "System").is_dir() or (root / "System64").is_dir():
-            for sub in ("System", "System64", "Maps", "Textures", "Sounds", "Music"):
-                d = root / sub
-                if d.is_dir():
+                if m and (cd / f"{m.group(1).upper()}.uxx").exists():
+                    g = m.group(1).upper()
+                    if g not in self.cache:
+                        self.cache[g] = m.group(2)
+                        self._cache_where[g] = cd
+        is_install = (root / "System").is_dir() or (root / "System64").is_dir() or bool(self._cache_dirs)
+        if is_install:
+            pkg_dirs = [root / s for s in ("System", "System64", "Maps", "Textures", "Sounds", "Music")] + dirs
+            done: set[str] = set()
+            for d in pkg_dirs:
+                k = str(d).lower()
+                if k in done or not d.is_dir():
+                    continue
+                done.add(k)
+                try:
                     for p in d.iterdir():
-                        if p.suffix.lower() in PKG_EXTS:
-                            self.files.setdefault(p.stem.lower(), []).append(p)
+                        if p.is_file():
+                            self._add_file(p)
+                except OSError:
+                    pass
         else:  # a loose folder of packages (a map collection): every package file below it
             for dirpath, _dirs, names in os.walk(root):
                 for n in names:
-                    p = Path(dirpath) / n
-                    if p.suffix.lower() in PKG_EXTS:
-                        self.files.setdefault(p.stem.lower(), []).append(p)
-        self._guid_memo: dict[Path, str | None] = {}
+                    self._add_file(Path(dirpath) / n)
+
+    def _guid(self, p: Path) -> str | None:
+        if p not in self._guid_memo:
+            self._guid_memo[p] = pkg_guid(p)
+        return self._guid_memo[p]
 
     def find(self, req: dict) -> tuple[Path, str] | None:
-        """(file, filename) holding exactly this package version, or None."""
+        """(file, filename) holding exactly this package version (GUID checked), or None."""
+        self._load()
         g = req["guid"]
         if g in self.cache:
-            return self.cache_dir / f"{g}.uxx", self.cache[g]
-        unknown = None
-        for p in self.files.get(req["pkg"].lower(), []):
-            if p not in self._guid_memo:
-                self._guid_memo[p] = pkg_guid(p)
-            if self._guid_memo[p] == g:
+            return self._cache_where.get(g, self.cache_dir) / f"{g}.uxx", self.cache[g]
+        for cd in self._cache_dirs:  # a cache file whose cache.ini line is gone
+            p = cd / f"{g}.uxx"
+            if p.is_file() and self._guid(p) == g:
+                return p, candidate_filenames(req)[0]
+        for p in self._files.get(req["pkg"].lower(), []):
+            if self._guid(p) == g:
                 return p, p.name
-            if self._guid_memo[p] is None:
-                unknown = p
-        if unknown is not None:  # unreadable header: give it the benefit of the doubt
-            return unknown, unknown.name
+        return None
+
+    def find_uz(self, req: dict, work: Path, sysdir: Path, log) -> tuple[Path, str] | None:
+        """A .uz file of this package (Name.u.uz) unpacked into work, only if the GUID matches."""
+        self._load()
+        for uz in self._uz.get(req["pkg"].lower(), []):
+            try:
+                data = uz.read_bytes()
+            except OSError:
+                continue
+            fname = uz.stem
+            out = unpack_uz(data, fname, work, sysdir, log)
+            if out is None:
+                continue
+            if pkg_guid(out) == req["guid"]:
+                return out, fname
+            out.unlink(missing_ok=True)
+        return None
+
+    def guess(self, req: dict) -> tuple[Path, str] | None:
+        """Last resort: a file of this name whose header cannot be read (so its version is unknown)."""
+        self._load()
+        for p in self._files.get(req["pkg"].lower(), []):
+            if self._guid(p) is None:
+                return p, p.name
         return None
 
     def _ini_text(self) -> str:
@@ -385,6 +539,7 @@ class Install:
         return req["pkg"].lower() in self.files
 
     def add_to_cache(self, src: Path, guid: str, filename: str) -> None:
+        self._load()
         self.cache_dir.mkdir(exist_ok=True)
         dst = self.cache_dir / f"{guid}.uxx"
         new_file = not dst.exists()
@@ -406,30 +561,78 @@ class Install:
             with open(ci, "w", encoding="latin-1", newline="") as f:
                 f.write(text)
         self.cache[guid] = filename
+        self._cache_where[guid] = self.cache_dir
+        if self.cache_dir not in self._cache_dirs:
+            self._cache_dirs.append(self.cache_dir)
 
 
-def find_other_installs(ut_dir: Path, extra: list[str]) -> list[Install]:
-    roots: list[Path] = [Path(e) for e in extra]
-    base = ut_dir.parent
-    # Killcam '99 knows its sources (package_sources); only the bare converter looks next to the game
-    for dirpath, dirnames, _ in ([] if SANDBOX else os.walk(base)):
-        depth = len(Path(dirpath).relative_to(base).parts)
-        if depth >= 3:
-            dirnames[:] = []
-        here = Path(dirpath)
-        if (here / "System").is_dir() and ((here / "Cache").is_dir() or (here / "Maps").is_dir()):
-            roots.append(here)
-            dirnames[:] = []
+def find_other_installs(ut_dir: Path, extra: list) -> list[Install]:
+    """Donor folders, in the order given. `extra` holds paths or (path, label) pairs. Killcam '99
+    passes its own list (package_donors); the bare converter also looks next to the game."""
+    roots: list[tuple[Path, str]] = [(Path(e[0]), e[1]) if isinstance(e, (tuple, list)) else (Path(e), "") for e in extra]
+    if not SANDBOX:
+        base = ut_dir.parent
+        for dirpath, dirnames, _ in os.walk(base):
+            depth = len(Path(dirpath).relative_to(base).parts)
+            if depth >= 3:
+                dirnames[:] = []
+            here = Path(dirpath)
+            if (here / "System").is_dir() and ((here / "Cache").is_dir() or (here / "Maps").is_dir()):
+                roots.append((here, "next to the game"))
+                dirnames[:] = []
     out, seen = [], {ut_dir.resolve()}
-    for r in roots:
+    for r, label in roots:
         try:
             rr = r.resolve()
         except OSError:
             continue
         if rr not in seen and rr.is_dir():
             seen.add(rr)
-            out.append(Install(rr))
+            out.append(Install(rr, label))
     return out
+
+
+def archive_word(pkg: str) -> str:
+    """The word an archive of this package is likely named after: InstaGibPlus_next-netcode-3de188f5
+    -> InstaGibPlus, CTF-KlondikeLE17 -> KlondikeLE17, SmartCTF_4G_FM2 -> SmartCTF."""
+    bare = re.sub(r"^[A-Za-z0-9]{2,5}-", "", pkg)
+    m = re.match(r"[A-Za-z][A-Za-z0-9]{3,}?(?=[_\-.\s]|v?\d|$)", bare)
+    return (m.group(0) if m else bare)[:40]
+
+
+def local_archive_package(req: dict, folders: list[Path], work: Path, log, limit: int = 25) -> tuple[Path, str] | None:
+    """Archives the player saved (Downloads, package folders) named after the package: look inside
+    for the exact version. Only names are matched first, so nothing big is opened for nothing."""
+    word = archive_word(req["pkg"]).lower()
+    if len(word) < 4:
+        return None
+    want = {req["pkg"].lower() + e for e in PKG_EXTS}
+    work.mkdir(parents=True, exist_ok=True)
+    tried = 0
+    for folder in folders:
+        if not folder.is_dir():
+            continue
+        for dirpath, dirnames, names in os.walk(folder):
+            if len(Path(dirpath).relative_to(folder).parts) >= 2:
+                dirnames[:] = []
+            for n in names:
+                if not n.lower().endswith((".zip", ".7z", ".rar")) or word not in n.lower():
+                    continue
+                if tried >= limit:
+                    return None
+                tried += 1
+                arch = Path(dirpath) / n
+                try:
+                    for fname, data in files_in_archive(arch, want, work):
+                        tmp = work / (fname + ".archive")
+                        tmp.write_bytes(data)
+                        if pkg_guid(tmp) == req["guid"]:
+                            log(f"    found {fname} (exact version) in {arch}")
+                            return tmp, fname
+                        tmp.unlink(missing_ok=True)
+                except Exception as e:
+                    log(f"    skipped {arch.name}: {e}")
+    return None
 
 
 def unpack_uz(data: bytes, fname: str, work: Path, sysdir: Path, log) -> Path | None:
@@ -786,17 +989,56 @@ def redirect_sources(sysdir: Path, extra: list[str]) -> list[str]:
 
 
 def check_demos(demos: list[Path], target: Install, others: list[Install], args, sysdir: Path) -> dict[Path, list[dict]]:
-    """Make sure every package each demo needs is in the target install, importing exact
-    matches from other UT folders and (unless disabled) downloading them. Returns the
-    packages still missing per demo."""
+    """Make sure every package each demo needs is in the target install. Local first, exact GUID
+    only: the other folders (packs, the UT folder the copy came from, your package folders, every
+    UT folder on this PC), then .uz files and saved archives in them, then (unless disabled) online.
+    Returns the packages still missing per demo."""
     sources = [] if args.no_download else redirect_sources(sysdir, args.redirect)
     nf_file = args.out / "_work" / "not_found_online_v2.txt"
+    work = args.out / "_work" / "downloads"
     not_found: dict[str, float] = {}
     if nf_file.exists() and not args.retry_online:
         for line in nf_file.read_text(encoding="utf-8").splitlines():
             parts = line.split()
             if len(parts) >= 2 and time.time() - float(parts[1]) < 7 * 86400:
                 not_found[parts[0]] = float(parts[1])
+    archive_dirs = [Path(os.environ.get("USERPROFILE", str(Path.home()))) / "Downloads"]
+    archive_dirs += [i.root for i in others if not ((i.root / "System").is_dir() or (i.root / "System64").is_dir())]
+    pc_scanned = False
+
+    def take(r: dict, src: Path, fname: str, where: str) -> None:
+        g = r["guid"]
+        if args.dry_run:
+            say(f"  would copy {r['pkg']} ({g[:8]}..) from {where}")
+        else:
+            target.add_to_cache(src, g, r["pkg"] + Path(fname).suffix)
+            say(f"  copied {r['pkg']} ({g[:8]}..) from {where}")
+
+    def from_folders(r: dict, donors: list[Install]) -> bool:
+        for inst in donors:
+            hit = inst.find(r)
+            if hit:
+                take(r, hit[0], hit[1], inst.root.name)
+                return True
+        return False
+
+    def from_files(r: dict) -> bool:
+        """.uz files in the donor folders, then archives you saved (unpacked to work, GUID checked)."""
+        if args.dry_run:
+            return False
+        for inst in others:
+            hit = inst.find_uz(r, work, sysdir, say)
+            if hit:
+                take(r, hit[0], hit[1], f"{inst.root.name} (.uz)")
+                hit[0].unlink(missing_ok=True)
+                return True
+        hit = local_archive_package(r, archive_dirs, work, say)
+        if hit:
+            take(r, hit[0], hit[1], "an archive on this PC")
+            hit[0].unlink(missing_ok=True)
+            return True
+        return False
+
     resolved: dict[str, bool] = {}
     missing: dict[Path, list[dict]] = {}
     for d in demos:
@@ -812,19 +1054,27 @@ def check_demos(demos: list[Path], target: Install, others: list[Install], args,
             if g not in resolved:
                 ok = target.find(r) is not None
                 if not ok and not args.no_import:
-                    for inst in others:
-                        hit = inst.find(r)
-                        if hit:
-                            if args.dry_run:
-                                say(f"  would copy {r['pkg']} from {inst.root.name}")
-                            else:
-                                target.add_to_cache(hit[0], g, r["pkg"] + Path(hit[1]).suffix)
-                                say(f"  copied {r['pkg']} ({g[:8]}..) from {inst.root.name}")
-                            ok = True
-                            break
+                    ok = from_folders(r, others) or from_files(r)
+                    # not in any folder known so far: search the whole PC for UT folders, once
+                    # (remembered for 30 days; the Packages page can search again any time)
+                    if not ok and not pc_scanned and SANDBOX and kc_config \
+                            and kc_config.installs_scan_due():
+                        pc_scanned = True
+                        say("  Searching this PC for other UT folders (once; this can take a few minutes) ...")
+                        try:
+                            kc_config.scan_pc_installs(lambda m: say("    " + m) if not m.startswith("===") else None)
+                        except Exception as e:
+                            say(f"    (the search stopped: {e})")
+                        known = {str(i.root).lower() for i in others} | {str(target.root.resolve()).lower()}
+                        new = [Install(p.resolve(), why) for p, why in kc_config.ut_installs()
+                               if str(p.resolve()).lower() not in known]
+                        if new:
+                            say(f"    {len(new)} more UT folder(s) to take packages from")
+                            others.extend(new)
+                            ok = from_folders(r, new)
                 if not ok and sources and not args.dry_run and g not in not_found:
                     say(f"  looking online for {r['pkg']} ...")
-                    hit = find_online(r, sources, demo_start(d), args.out / "_work" / "downloads", sysdir, say)
+                    hit = find_online(r, sources, demo_start(d), work, sysdir, say)
                     if hit:
                         target.add_to_cache(hit[0], g, r["pkg"] + Path(hit[1]).suffix)
                         if SANDBOX:  # keep a copy in packs\downloads, so it is never downloaded again
@@ -841,12 +1091,43 @@ def check_demos(demos: list[Path], target: Install, others: list[Install], args,
                         nf_file.parent.mkdir(parents=True, exist_ok=True)
                         with open(nf_file, "a", encoding="utf-8") as f:
                             f.write(f"{g} {not_found[g]:.0f} {r['pkg']}\n")
+                if not ok:
+                    # last resort: a file of this name whose header cannot be read (version unknown)
+                    if target.guess(r):
+                        ok = True
+                    elif not args.no_import:
+                        for inst in others:
+                            hit = inst.guess(r)
+                            if hit:
+                                take(r, hit[0], hit[1], f"{inst.root.name} (version could not be read)")
+                                ok = True
+                                break
                 resolved[g] = ok
             if not resolved[g] and not (r["flags"] & PKG_CLIENT_OPTIONAL):
                 still.append(r)
         if still:
             missing[d] = still
     return missing
+
+
+def donor_summary(others: list[Install]) -> str:
+    """'base pack, packages found online, the UT folder your copy came from, 14 other UT folders'"""
+    names = {"base": "base pack", "downloads": "packages found online"}
+    parts, n_ut, n_folder = [], 0, 0
+    for i in others:
+        if kc_config and i.root.parent == kc_config.PACKS.resolve():
+            parts.append(names.get(i.root.name, i.root.name))
+        elif i.label == "the UT folder your copy came from":
+            parts.append(f"{i.label} ({i.root.name})")
+        elif i.label == "your package folder":
+            n_folder += 1
+        else:
+            n_ut += 1
+    if n_folder:
+        parts.append(f"{n_folder} package folder(s)")
+    if n_ut:
+        parts.append(f"{n_ut} other UT folder(s)")
+    return ", ".join(parts) or "nothing"
 
 
 def prepare_packages(demos: list[Path], args, ut_dir: Path) -> dict[Path, list[dict]]:
@@ -856,8 +1137,14 @@ def prepare_packages(demos: list[Path], args, ut_dir: Path) -> dict[Path, list[d
                                           for s in ("System", "System64")) else ut_dir / "System"
     others = [] if args.no_import else find_other_installs(ut_dir, args.import_from)
     if others:
-        say(f"  other UT folders searched for exact matches: {', '.join(i.root.name for i in others)}")
+        say(f"  packages are taken from: {donor_summary(others)}")
+        for i in others:
+            say(f"    {i.root}  ({i.label})")
     missing = check_demos(demos, Install(ut_dir), others, args, sysdir)
+    if missing and others and not args.no_import:
+        n = sum(1 for i in others if (i.root / "System").is_dir() or (i.root / "System64").is_dir())
+        say(f"  searched {n} UT folder(s) on this PC. Have another one (a USB drive, a backup)? "
+            "Add it on the Packages page, or search the whole PC there.")
     fix_native_loaders(demos, ut_dir, sysdir)
     return missing
 
@@ -1254,6 +1541,14 @@ class Win:
     def focus(self, hwnd: int) -> None:
         self.u32.ShowWindow(hwnd, 9)  # SW_RESTORE
         self.u32.SetForegroundWindow(hwnd)
+
+    def keep_visible(self, hwnd: int) -> bool:
+        """A minimised game hardly runs and draws nothing (the recording freezes). Put it back,
+        without taking the focus from what you are doing. True when it was minimised."""
+        if not hwnd or not self.u32.IsIconic(hwnd):
+            return False
+        self.u32.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE
+        return True
 
 
 # --------------------------------------------------------------------------------------
@@ -1922,18 +2217,28 @@ def rotate_log(path: Path, keep_bytes: int = 2_000_000) -> None:
         pass
 
 
-def package_sources() -> list[Path]:
+def package_donors() -> list[tuple[Path, str]]:
     """Where missing packages are copied from, in this order: the shipped base pack, packages found
-    online earlier, then the player's own package folders (Packages page). Only ever READ."""
-    out: list[Path] = []
+    online earlier, the UT folder the copy was made from (you keep playing there, so it has the
+    newest mod versions), your package folders (Packages page), then every other UT folder on this
+    PC (Desktop, registry, common places, the whole-PC search). Only ever READ."""
+    out: list[tuple[Path, str]] = []
     if kc_config:
         for p in (kc_config.BASE_PACK, kc_config.DOWNLOADS):
             if (p / "Cache" / "cache.ini").exists():
-                out.append(p)
+                out.append((p, "pack"))
+        installs = kc_config.ut_installs()
+        first = [x for x in installs if x[1] == "the UT folder your copy came from"]
+        out += first
         for f in load_settings().get("library_sources") or []:
             if Path(f).is_dir():
-                out.append(Path(f))
+                out.append((Path(f), "your package folder"))
+        out += [x for x in installs if x not in first]
     return out
+
+
+def package_sources() -> list[Path]:
+    return [p for p, _why in package_donors()]
 
 
 def desktop_installs() -> list[Path]:
@@ -2249,6 +2554,36 @@ def scan_speed(r: dict, args) -> tuple[float, str]:
     return default_game_speed(args), "usual speed of your other demos"
 
 
+SCAN_COPY_N = __import__("itertools").count(1)
+SCAN_COPIES_IN_USE: set[str] = set()   # demo copies a scan instance is using right now
+SCAN_COPIES_LOCK = threading.Lock()
+
+
+def copy_with_retry(src: Path, dst: Path, tries: int = 10) -> None:
+    """Copy a demo for the game; a file the virus scanner (or a closing game) still holds is retried."""
+    for i in range(tries):
+        try:
+            shutil.copyfile(src, dst)
+            return
+        except PermissionError:
+            if i == tries - 1:
+                raise
+            time.sleep(1)
+
+
+def clear_scan_copies(sysdir: Path) -> None:
+    """Remove the scans' demo copies no instance uses any more (one still held stays until later)."""
+    with SCAN_COPIES_LOCK:
+        busy = set(SCAN_COPIES_IN_USE)
+    for f in sysdir.glob("ut2vid_tmp_s*.dem"):
+        if f.name.lower() in busy:
+            continue
+        try:
+            f.unlink()
+        except OSError:
+            pass
+
+
 def scan_one(demo: Path, args, ut_exe: Path, sysdir: Path, win, slot: int = 0, emit=None) -> dict | None:
     """Play one demo as fast as possible with the UT2VidHook console and collect its HUD messages.
     slot: which of the parallel scan instances this is; every instance has its own demo copy,
@@ -2259,9 +2594,24 @@ def scan_one(demo: Path, args, ut_exe: Path, sysdir: Path, win, slot: int = 0, e
     est = estimate_duration(demo) or 30 * 60
     max_wait = est * 1.1 + 180  # never slower than real time (+ margin)
     emit(f"Scan: {demo.name}")
-    tmp_demo, exec_file, log_file = f"ut2vid_tmp_s{slot}.dem", f"ut2vid_exec_s{slot}.txt", f"ut2vid_scan{slot}.log"
+    exec_file, log_file = f"ut2vid_exec_s{slot}.txt", f"ut2vid_scan{slot}.log"
+    # a fresh copy name for every scan: the copy of the scan before can still be held for a moment
+    # (the game closing, the virus scanner reading the new file), which made every following scan of
+    # that slot fail with 'Permission denied'
+    clear_scan_copies(sysdir)
+    tmp_demo = f"ut2vid_tmp_s{slot}_{next(SCAN_COPY_N)}.dem"
+    with SCAN_COPIES_LOCK:
+        SCAN_COPIES_IN_USE.add(tmp_demo.lower())
+    try:
+        return _scan_one(demo, args, ut_exe, sysdir, win, slot, emit, tmp_demo, exec_file, log_file, est, max_wait, tag)
+    finally:
+        with SCAN_COPIES_LOCK:
+            SCAN_COPIES_IN_USE.discard(tmp_demo.lower())
+
+
+def _scan_one(demo, args, ut_exe, sysdir, win, slot, emit, tmp_demo, exec_file, log_file, est, max_wait, tag):
     copy = sysdir / tmp_demo
-    shutil.copyfile(demo, copy)
+    copy_with_retry(demo, copy)
     (sysdir / exec_file).write_text(f"DEMOPLAY {tmp_demo}\r\n", encoding="ascii")
     if getattr(args, "scan_ini_text", None):  # this demo's own versions of sounds/textures the game loads first
         (sysdir / args.scan_ini.format(slot=slot)).write_text(
@@ -2305,6 +2655,8 @@ def scan_one(demo: Path, args, ut_exe: Path, sysdir: Path, win, slot: int = 0, e
             now = time.time()
             if now - last_look >= (5 if last_t >= 0 else 1.5) and log.exists():
                 last_look = now
+                if last_t >= 0 and hasattr(args, "_scan_peaks"):
+                    args._scan_peaks.append(process_memory_gb(getattr(ut, "_handle", None)))
                 try:
                     txt = log.read_text(encoding="latin-1", errors="replace")
                 except OSError:
@@ -2465,15 +2817,42 @@ def boost_process(pid: int, above_normal: bool = True, high: bool = False) -> No
             k32.SetPriorityClass(h, 0x00000080)  # HIGH_PRIORITY_CLASS
         elif above_normal:  # parallel scans stay at normal priority, so the PC stays responsive
             k32.SetPriorityClass(h, 0x00008000)  # ABOVE_NORMAL_PRIORITY_CLASS
-        st = PPTS(1, 0x1, 0x0)  # PROCESS_POWER_THROTTLING_EXECUTION_SPEED: off
-        k32.SetProcessInformation(h, 4, ctypes.byref(st), ctypes.sizeof(st))  # ProcessPowerThrottling
+        # EXECUTION_SPEED (0x1): no efficiency mode. IGNORE_TIMER_RESOLUTION (0x4): Windows 11 ignores a
+        # program's fine timer while none of its windows can be seen (the game behind your other
+        # windows); the game's frame limiter then sleeps in 15.6 ms steps, about 64 fps at best and
+        # uneven, which shows as stutter in a 60 fps recording. Both off, in ONE call (every call
+        # replaces the whole setting). Windows 10 does not know 0x4 and refuses it: then 0x1 alone.
+        for mask in (0x1 | 0x4, 0x1):
+            st = PPTS(1, mask, 0x0)
+            if k32.SetProcessInformation(h, 4, ctypes.byref(st), ctypes.sizeof(st)):  # ProcessPowerThrottling
+                break
         k32.CloseHandle(h)
     except Exception:
         pass
 
 
+_HOOK_FRESH: set[str] = set()
+
+
 def hook_built(sysdir: Path) -> bool:
-    return (sysdir / f"{HOOK_CONSOLE.split('.')[0]}.u").exists()
+    """The add-on is in the game. A newer one that came with this release replaces it first (once per
+    run): an update of the add-on (1.3.3: lights of spent shock beams off) then works without
+    running the setup again. Only the add-on's own file is replaced, and only if it is there."""
+    u = sysdir / f"{HOOK_CONSOLE.split('.')[0]}.u"
+    shipped = Path(__file__).resolve().parent / "hook" / u.name
+    key = str(u).lower()
+    if key not in _HOOK_FRESH and u.exists() and shipped.exists():
+        _HOOK_FRESH.add(key)
+        try:
+            new = shipped.read_bytes()
+            if u.read_bytes() != new:
+                tmp = u.with_name(u.name + ".new")
+                tmp.write_bytes(new)
+                os.replace(tmp, u)
+                say(f"  kill detection add-on updated to the version of this release ({u})")
+        except OSError as e:
+            say(f"  note: could not update the kill detection add-on ({e}); run the setup again")
+    return u.exists()
 
 
 def hook_calls(seen: list[tuple[float, str]], video_epoch: float, args, player: str, speed: float | None = None):
@@ -2489,7 +2868,7 @@ def hook_calls(seen: list[tuple[float, str]], video_epoch: float, args, player: 
             continue
         hooked = hooked or "UT2VID HOOKED" in line
         m = re.search(r"UT2VID (?:MSG|PROGRESS|SEGMENT (?:START|END) n=\d+) t=([-\d.]+)", line)
-        if m:
+        if m and wall != float("inf"):  # lines read after UT closed have no clock time
             anchors.append((float(m.group(1)), wall - float(m.group(1))))
         if "UT2VID MSG" in line:
             msgs += parse_scan_log(line, player)["messages"]
@@ -2537,6 +2916,130 @@ def carrier_kill_times(messages: list[dict]) -> set[float]:
     return out
 
 
+CAPRUN_MIN_DEFAULT = 7.0   # score a capture run needs to be a moment (the app's default; on the
+                           # 59 test demos: 11 of the 38 captures, every one with a story)
+CAPRUN_MAX_LEAD = 75.0     # a run's clip starts at most this long before the capture
+_FLAG_COL = re.compile(r"\b(red|blue|green|gold)\b", re.I)
+_MULTI_POINTS = {"doublekill": 1.0, "multikill": 2.0, "megakill": 2.5, "ultrakill": 3.0, "monsterkill": 4.0,
+                 "ludicrouskill": 4.0, "holyshit": 4.0}
+_SPREES = ("killingspree", "rampage", "dominating", "unstoppable", "godlike", "whickedsick", "wickedsick")
+
+
+def capture_runs(messages: list[dict]) -> list[dict]:
+    """Every capture by the recording player as a whole run, scored by what happened on the way
+    (instead of one hard rule like 'an Ultra Kill within 15 s before the capture').
+    A run starts when YOU take the enemy flag (from their base: CTFMessage switch 6, or from the
+    field: switch 4) and ends with YOUR capture (switch 0). Dropping it and taking it back within
+    10 s keeps the run going; their flag going home ends it. Points (each one listed as a reason):
+      carrying it: 1 per 10 s (up to 4) | each kill with the flag: 1.5 | the biggest multi kill
+      on the way: 1 (Double) .. 4 (Monster and up) | a spree call on the way: 1 | you killed their
+      flag carrier or returned your own flag shortly before (20 s): 2 each | both flags out (they
+      had yours while you ran): 1 | a full run from their base: 1 | taking it back after
+      dropping it: 1 (up to 2).
+    Returns [{t_start (where the clip's story starts), t_pick, t_cap, score, reasons:[(text, points)]}]."""
+    ctf = [m for m in messages if m["t"] >= 0 and m["class"].lower().endswith(".ctfmessage")]
+    kills = [k for k, is_k, _v in own_kills_detail(messages) if is_k]
+    fck = sorted(carrier_kill_times(messages))
+    calls = [(m["t"], m["call"]) for m in messages if m.get("own") and m.get("call")]
+    state: dict[str, str] = {}
+    out, run = [], None
+    for m in ctf:
+        sw = int(m["switch"])
+        c = _FLAG_COL.search(m.get("text", ""))
+        col = c.group(1).lower() if c else None
+        rec = bool(m.get("recorder"))
+        if rec and sw in (4, 6) and col:
+            if run and run["col"] == col and run.get("dropped_at") is not None and m["t"] - run["dropped_at"] <= 10:
+                run["regained"] += 1; run["dropped_at"] = None
+                run["carry_from"] = m["t"]
+            else:
+                run = {"col": col, "t_pick": m["t"], "carry_from": m["t"], "carried": 0.0, "base": sw == 6,
+                       "regained": 0, "dropped_at": None, "standoff": False}
+        elif rec and sw == 2 and run and col == run["col"]:
+            run["carried"] += m["t"] - run["carry_from"]
+            run["dropped_at"] = m["t"]
+        elif sw in (1, 3, 5) and run and col == run["col"]:
+            run = None                       # their flag went home
+        elif run and run.get("dropped_at") is not None and sw in (4, 6) and col == run["col"] and not rec:
+            run = None                       # someone else carries it on
+        if col:
+            state[col] = {0: "home", 1: "home", 3: "home", 5: "home", 2: "dropped", 4: "carried", 6: "carried"}.get(sw, state.get(col, "home"))
+        if run and col and col != run["col"] and state.get(col) in ("carried", "dropped"):
+            run["standoff"] = True
+        if rec and sw == 0 and run and run.get("dropped_at") is None:
+            t_cap = m["t"]
+            carried = run["carried"] + (t_cap - run["carry_from"])
+            t0 = run["t_pick"]
+            reasons = []
+            pts = min(carried, 40.0) / 10.0
+            reasons.append((f"carried the flag {carried:.0f} s", round(pts, 1)))
+            ks = [k for k in kills if t0 - 0.2 <= k <= t_cap]
+            if ks:
+                reasons.append((f"{len(ks)} kill{'s' * (len(ks) > 1)} with the flag", 1.5 * len(ks)))
+            on_way = [c for t, c in calls if t0 - 0.2 <= t <= t_cap + 0.5]
+            best = max((c for c in on_way if c in _MULTI_POINTS), key=lambda c: _MULTI_POINTS[c], default=None)
+            if best:
+                reasons.append((f"{display(best)} on the way", _MULTI_POINTS[best]))
+            spree = next((c for c in reversed(on_way) if c in _SPREES), None)
+            if spree:
+                reasons.append((f"{display(spree)} on the way", 1.0))
+            lead = t0
+            f = [k for k in fck if t0 - 20 <= k <= t_cap]
+            if f:
+                reasons.append(("you killed their flag carrier", 2.0)); lead = min(lead, f[0])
+            rets = [x["t"] for x in ctf if x.get("recorder") and int(x["switch"]) == 1 and t0 - 20 <= x["t"] <= t_cap]
+            if rets:
+                reasons.append(("you returned your own flag", 2.0)); lead = min(lead, rets[0])
+            if run["standoff"]:
+                reasons.append(("both flags out", 1.0))
+            if run["base"]:
+                reasons.append(("full run from their base", 1.0))
+            if run["regained"]:
+                reasons.append(("took it back after dropping it", float(min(run["regained"], 2))))
+            score = round(sum(p for _r, p in reasons), 1)
+            out.append({"t_start": max(lead, t_cap - CAPRUN_MAX_LEAD), "t_pick": t0, "t_cap": t_cap,
+                        "score": score, "reasons": reasons})
+            run = None
+    return out
+
+
+def best_multi(calls: list[str]) -> str | None:
+    """The highest multi kill in a list of calls (Double Kill included), or None."""
+    return max((c for c in calls if c in NAME_ORDER[:7]), key=NAME_ORDER.index, default=None)
+
+
+def captures_with_multi(messages: list[dict], pattern: str, lead: float) -> list[tuple[float, list[str], float]]:
+    """Your captures with a multi kill of yours matching `pattern` in the sequence: from `lead`
+    seconds before you take their flag until you score, however long the run is. As events for
+    wanted_events; the sequence starts at the first such multi kill or at the pickup."""
+    calls = [m for m in messages if m["t"] >= 0 and m.get("own") and m.get("call") in NAME_ORDER[:7]
+             and re.search(pattern, m["call"], re.I)]
+    out = []
+    for r in capture_runs(messages):
+        near = [m for m in calls if r["t_pick"] - lead <= m["t"] <= r["t_cap"] + 0.5]
+        if near:
+            out.append((min(near[0]["t"], r["t_pick"]), [best_multi([m["call"] for m in near]), "capture"], r["t_cap"]))
+    return out
+
+
+def kill_rushes(messages: list[dict], count: int, window: float) -> list[list[float]]:
+    """Stretches in which you made at least `count` kills within `window` seconds, as lists of kill
+    times. The game's multi kill starts over after a gap of 3 game seconds, so 8 kills in 20 seconds
+    can pass with nothing higher than a Double Kill; this finds those."""
+    kills = own_kill_times(messages)
+    out, i = [], 0
+    while count > 1 and i + count <= len(kills):
+        if kills[i + count - 1] - kills[i] > window:
+            i += 1
+            continue
+        j = i + count - 1
+        while j + 1 < len(kills) and kills[j + 1] - kills[j + 2 - count] <= window:
+            j += 1
+        out.append(kills[i:j + 1])
+        i = j + 1
+    return out
+
+
 def wanted_events(messages: list[dict], args) -> list[tuple[float, list[str], float]]:
     """Everything worth a clip: [(demo time, names, demo time the action lasts until)].
     1. your own announcer calls matching --clip-on (Mega Kill and up, Rampage and up, ...), by the
@@ -2546,7 +3049,15 @@ def wanted_events(messages: list[dict], args) -> list[tuple[float, list[str], fl
     3. one matching --capture-combo-on followed within --capture-window seconds by YOU capturing
        (switch 0);
     4. one matching --carrier-combo-on whose streak includes killing the enemy flag carrier.
-    Each of the three falls back to --combo-on (default Multi Kill or higher)."""
+       Each of the three falls back to --combo-on (default Multi Kill or higher).
+    5. your capture runs scoring at least --caprun-min (capture_runs);
+    6. your captures with a multi kill matching --capmulti-on in the sequence (captures_with_multi);
+    7. --rush-kills kills within --rush-window seconds that no clip of 1-6 covers (kill_rushes).
+    With --capmulti-only, 6 is the only thing that counts."""
+    capmulti = getattr(args, "capmulti_on", None) or ""
+    with_multi = captures_with_multi(messages, capmulti, getattr(args, "capmulti_lead", 20.0)) if capmulti else []
+    if capmulti and getattr(args, "capmulti_only", False):
+        return with_multi
     def hit(m, pattern):
         # only the call as shown and labelled; plain UT's name for the same kill count (alt_call)
         # would let a mod's Mega Kill through "Ultra Kill and up", or its Ultra Kill through "Monster"
@@ -2572,6 +3083,16 @@ def wanted_events(messages: list[dict], args) -> list[tuple[float, list[str], fl
         chain = m.get("chain") or []
         if ok["carrier"] and fck and any(round(k, 3) in {round(x, 3) for x in fck} for k, _v in chain):
             ev.append((m["t"], [m["call"], "fckill"], m["t"]))
+    # 5. capture runs scoring at least --caprun-min (see capture_runs)
+    cmin = getattr(args, "caprun_min", 0) or 0
+    if cmin > 0:
+        for r in capture_runs(messages):
+            if r["score"] >= cmin:
+                multi = best_multi([m["call"] for m in messages if m.get("own") and m.get("call")
+                                    and r["t_start"] - 0.2 <= m["t"] <= r["t_cap"] + 0.5])
+                # a Double Kill is in nearly every run: only a Multi Kill and up is worth naming
+                ev.append((r["t_start"], ([multi] if multi in MULTI_PLUS else []) + ["caprun"], r["t_cap"]))
+    ev += with_multi
     # one streak gives several multi kill messages: keep one combo per return / capture / streak,
     # named after its highest (= latest) multi kill
     ev.sort(key=lambda e: e[0])
@@ -2580,26 +3101,60 @@ def wanted_events(messages: list[dict], args) -> list[tuple[float, list[str], fl
     for t, names, until in ev:
         tag = next((n for n in names if n in COMBOS), None)
         if tag:
-            m = next(x for x in messages if x["t"] == t and x.get("call") == names[0])
-            key = (tag, until if tag != "fckill" else round((m.get("chain") or [[t]])[0][0], 3))
+            key = (tag, until)
+            if tag == "fckill":
+                m = next(x for x in messages if x["t"] == t and x.get("call") == names[0])
+                key = (tag, round((m.get("chain") or [[t]])[0][0], 3))
             if key in key_of:
                 i = key_of[key]
-                out[i] = (out[i][0], [names[0], tag], max(out[i][2], until))
+                out[i] = (out[i][0], [best_multi([names[0], out[i][1][0]]) or names[0], tag], max(out[i][2], until))
                 continue
             key_of[key] = len(out)
         out.append((t, names, until))
+    # 7. kill rushes: one that a clip already shows (3 of 4 kills or more) adds nothing
+    rush = int(getattr(args, "rush_kills", 0) or 0)
+    if rush > 1:
+        have = merge_parts(messages, out, args)
+        for ks in kill_rushes(messages, rush, getattr(args, "rush_window", 20.0)):
+            if not any(sum(a <= k <= b for k in ks) >= 0.75 * len(ks) for a, b, _n, _t in have):
+                out.append((ks[0], [f"rush*{len(ks)}"], ks[-1]))
+        out.sort(key=lambda e: e[0])
     return out
 
 
 def plan_parts(messages: list[dict], args) -> list[tuple[float, float, list[str], float]]:
     """Parts of the demo to record: from a few seconds before the kill streak that leads to a
     wanted call until args.part_after seconds after the last kill of that streak.
-    Returns [(start, end, call names, demo time of the first call)]."""
+    A multi kill called more than once in a part is named with its count ('monsterkill*3', shown as
+    'x3 Monster Kill'). Returns [(start, end, call names, demo time of the first call)]."""
+    out = []
+    for a, b, names, t0 in merge_parts(messages, wanted_events(messages, args), args):
+        a, b, names = round(a, 2), round(b, 2), order_names(names)
+        out.append((a, b, [with_count(messages, n, a, b) for n in names], t0))
+    return out
+
+
+def with_count(messages: list[dict], name: str, a: float, b: float) -> str:
+    """'monsterkill' -> 'monsterkill*3' when the game called it three times for you between a and b.
+    Every call counts: 7 kills in one streak are three Monster Kill calls (the 5th, 6th and 7th).
+    Except Multi Kill, once per streak: SmartCTF's Triple Kill and Multi Kill are both 'multikill'."""
+    if name not in MULTI_PLUS:
+        return name
+    calls = [m for m in messages if m.get("own") and m.get("call") == name and a <= m["t"] <= b]
+    n = len(calls)
+    if name == "multikill":
+        n = len({(m.get("chain") or [[m["t"]]])[0][0] for m in calls})
+    return f"{name}*{n}" if n > 1 else name
+
+
+def merge_parts(messages: list[dict], events: list[tuple[float, list[str], float]], args) -> list[list]:
+    """Events (see wanted_events) -> parts [start, end, names, demo time of the first call], with
+    the lead-in and run-out; parts that touch become one."""
     kills = sorted(m["t"] for m in messages if m["t"] >= 0 and (
         ("killermessage" in m["class"].lower() and m.get("recorder"))
         or (m["own"] and m["call"])))
     parts: list[list] = []
-    for t, names, until in wanted_events(messages, args):
+    for t, names, until in events:
         first = last = t
         for k in reversed([k for k in kills if k <= t]):
             if first - k <= 4.0:
@@ -2614,43 +3169,72 @@ def plan_parts(messages: list[dict], args) -> list[tuple[float, float, list[str]
             parts[-1][2] += names
         else:
             parts.append([a, b, list(names), t])
-    return [(round(a, 2), round(b, 2), order_names(n), t0) for a, b, n, t0 in parts]
+    return parts
 
 
 NAME_ORDER = ["doublekill", "multikill", "megakill", "ultrakill", "monsterkill", "ludicrouskill", "holyshit",
               "killingspree", "rampage", "dominating", "unstoppable", "godlike", "whickedsick",
-              "fckill", "flagreturn", "capture"]
+              "fckill", "flagreturn", "capture", "caprun", "rush"]
+
+
+def base_name(name: str) -> str:
+    """'monsterkill*3' -> 'monsterkill'"""
+    return name.partition("*")[0]
 
 
 def order_names(names: list[str]) -> list[str]:
-    """Clip label: the highest multi kill, the highest spree, then 'flagreturn' (and anything else)."""
+    """Clip label: the highest multi kill, the highest spree, then 'flagreturn' (and anything else).
+    'Capture Run' says 'Capture' already; a kill rush is only named without a Mega Kill or higher."""
     u = list(dict.fromkeys(names))
+    rushes = [n for n in u if base_name(n) == "rush"]
+    if rushes:
+        u = [n for n in u if n not in rushes]
+        if not any(n in NAME_ORDER[2:7] for n in u):
+            u.append(max(rushes, key=lambda n: int(n.partition("*")[2] or 0)))
+    if "caprun" in u and "capture" in u:
+        u.remove("capture")
     kills = [n for n in u if n in NAME_ORDER[:7]]
     sprees = [n for n in u if n in NAME_ORDER[7:13]]
     rest = [n for n in u if n not in NAME_ORDER[:13]]
     out = ([max(kills, key=NAME_ORDER.index)] if kills else []) + \
           ([max(sprees, key=NAME_ORDER.index)] if sprees else []) + rest
-    return sorted(out, key=lambda n: NAME_ORDER.index(n) if n in NAME_ORDER else 99)
+    return sorted(out, key=lambda n: NAME_ORDER.index(base_name(n)) if base_name(n) in NAME_ORDER else 99)
 
 
 DISPLAY = {"doublekill": "Double Kill", "multikill": "Multi Kill", "megakill": "Mega Kill", "ultrakill": "Ultra Kill",
            "monsterkill": "Monster Kill", "ludicrouskill": "Ludicrous Kill", "holyshit": "Holy Shit",
            "killingspree": "Killing Spree", "rampage": "Rampage", "dominating": "Dominating",
            "unstoppable": "Unstoppable", "godlike": "Godlike", "whickedsick": "Wicked Sick", "wickedsick": "Wicked Sick",
-           "fckill": "Flag Carrier Kill", "flagreturn": "Flag Return", "capture": "Capture",
+           "fckill": "Flag Carrier Kill", "flagreturn": "Flag Return", "capture": "Capture", "caprun": "Capture Run",
            "firstblood": "First Blood", "headshot": "Headshot"}
 # which call names the clip's folder: the special combos first, then the rarest call
-CATEGORY_ORDER = ["capture", "flagreturn", "fckill", "holyshit", "ludicrouskill", "whickedsick", "wickedsick",
+CATEGORY_ORDER = ["caprun", "capture", "flagreturn", "fckill", "holyshit", "ludicrouskill", "whickedsick", "wickedsick",
                   "godlike", "monsterkill", "unstoppable", "ultrakill", "dominating", "megakill", "rampage",
-                  "multikill", "killingspree", "doublekill"]
+                  "multikill", "rush", "killingspree", "doublekill"]
 
 
 def display(name: str) -> str:
-    return DISPLAY.get(name, name)
+    """'monsterkill' -> 'Monster Kill', 'monsterkill*3' -> 'x3 Monster Kill', 'rush*8' -> '8 Kill Rush'"""
+    base, _, n = name.partition("*")
+    if base == "rush":
+        return f"{n} Kill Rush" if n else "Kill Rush"
+    return (f"x{n} " if n else "") + DISPLAY.get(base, base)
+
+
+def undisplay(label: str) -> str:
+    """display() the other way round: a clip's label back to its name."""
+    m = re.fullmatch(r"(\d+) Kill Rush", label)
+    if m:
+        return f"rush*{m.group(1)}"
+    m = re.fullmatch(r"x(\d+) (.+)", label)
+    text = m.group(2) if m else label
+    base = next((k for k, v in DISPLAY.items() if v == text), text)
+    return f"{base}*{m.group(1)}" if m else base
 
 
 def clip_category(names: list[str]) -> str:
-    best = min(names, key=lambda n: CATEGORY_ORDER.index(n) if n in CATEGORY_ORDER else 99, default="other")
+    best = min(map(base_name, names), key=lambda n: CATEGORY_ORDER.index(n) if n in CATEGORY_ORDER else 99,
+               default="other")
     return display(best)
 
 
@@ -2662,6 +3246,15 @@ def clip_dest(root: Path, names: list[str], title: str, t_call: float, ext: str)
     """<root>/<call type>/<title> - 12m30s Monster Kill + Flag Return.<ext>"""
     label = " + ".join(dict.fromkeys(display(n) for n in names))
     return root / safe_name(clip_category(names)) / f"{safe_name(title)} - {stamp_of(t_call)} {safe_name(label)}.{ext}"
+
+
+def same_moment_made(dst: Path, names: set[str]) -> bool:
+    """Is there a clip of this moment already, also when it was labelled differently? names: lower
+    case file names. The part before the label ('<title> - 12m30s ') tells the moment."""
+    if dst.name.lower() in names:
+        return True
+    m = re.match(r".* - \d+m\d\ds ", dst.name)
+    return bool(m) and any(n.startswith(m.group(0).lower()) for n in names)
 
 
 _MAP_CACHE: dict[str, str | None] = {}
@@ -2838,9 +3431,22 @@ def scan_first(todo: list[Path], args, ut_dir: Path) -> list[Path] | None:
         refresh_clip_options(args)  # options changed while the demos were being scanned count
         calls = [(t, "+".join(n)) for t, n, _ in wanted_events(r["messages"], args)]
         chosen = (getattr(args, "moments_map", None) or {}).get(d.name)
-        if calls and chosen is not None and not args.whole_demo:
-            # only the moments picked in the Demobuild window; picked means 'record it', also again
-            parts = [p for p in plan_parts(r["messages"], args) if any(abs(p[3] - t) < 0.6 for t in chosen)]
+        if chosen is not None and not args.whole_demo:
+            # only the moments picked in the Demobuild window; picked means 'record it', also again.
+            # A moment is a call time, or (Record again on a clip) {"t", "part", "labels"}: the clip's
+            # own part, used when the current clip options plan that moment differently.
+            planned = plan_parts(r["messages"], args) if calls else []
+            parts = []
+            for m in chosen:
+                t = float(m["t"] if isinstance(m, dict) else m)
+                p = next((p for p in planned if abs(p[3] - t) < 0.6), None)
+                if isinstance(m, dict) and m.get("part") and m.get("labels"):
+                    # the clip keeps its name, so the new recording takes the old one's place
+                    a, b = p[:2] if p else map(float, m["part"])
+                    p = (a, b, [undisplay(x) for x in m["labels"]], t)
+                if p is not None and p not in parts:
+                    parts.append(p)
+            parts.sort(key=lambda p: p[0])
             if not parts:
                 say(f"  {d.name}: the picked moment(s) are not in the scan any more (rescanned or settings changed?)")
                 continue
@@ -2869,7 +3475,8 @@ def scan_first(todo: list[Path], args, ut_dir: Path) -> list[Path] | None:
 
 
 LIVE_OPTIONS = ("clip_on", "combo_on", "return_combo_on", "capture_combo_on", "carrier_combo_on", "return_window",
-                "capture_window", "no_carrier_kills", "part_before", "part_after")
+                "capture_window", "no_carrier_kills", "caprun_min", "capmulti_on", "capmulti_lead", "capmulti_only",
+                "rush_kills", "rush_window", "part_before", "part_after")
 
 
 def refresh_clip_options(args) -> bool:
@@ -2909,12 +3516,38 @@ def replan_demo(d: Path, args) -> list | None:
     return [p for p in plan_parts(r["messages"], args) if not part_done(d, p, args)]
 
 
-def auto_scan_jobs() -> int:
-    """How many UT instances scan side by side when --scan-jobs is not given. UT99 runs its game
-    on one thread, so every instance needs about one CPU core; two threads are left for Windows,
-    ffmpeg and you, and every instance needs about 0.5 GB of free memory. At most 4."""
+SCAN_GB_DEFAULT = 0.8   # memory one scanning game takes (measured: 0.6-0.75 GB working set on UT 469)
+MEM_RESERVE_GB = 1.5    # left free for Windows, the app, ffmpeg and you
+
+
+def physical_cores() -> int:
+    """CPU cores, not threads: UT runs its game on one thread, and the two threads of one core share
+    that core's speed, so one scanning game per core is what a PC really carries."""
     threads = os.cpu_count() or 2
-    jobs = min(4, max(1, threads // 2 - 1))
+    if IS_WINDOWS:
+        try:
+            import ctypes
+            k32 = ctypes.windll.kernel32
+            size = ctypes.c_ulong(0)
+            k32.GetLogicalProcessorInformationEx(0, None, ctypes.byref(size))  # 0 = RelationProcessorCore
+            buf = ctypes.create_string_buffer(size.value)
+            if size.value and k32.GetLogicalProcessorInformationEx(0, buf, ctypes.byref(size)):
+                n, off = 0, 0
+                while off < size.value:
+                    rec_size = int.from_bytes(buf.raw[off + 4:off + 8], "little")
+                    if rec_size <= 0:
+                        break
+                    n += 1
+                    off += rec_size
+                if n:
+                    return n
+        except Exception:
+            pass
+    return max(1, threads // 2)
+
+
+def memory_gb() -> tuple[float, float]:
+    """(free, total) memory in GB; (8, 16) when it cannot be read."""
     if IS_WINDOWS:
         try:
             import ctypes
@@ -2928,10 +3561,201 @@ def auto_scan_jobs() -> int:
             ms = MS()
             ms.dwLength = ctypes.sizeof(MS)
             if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
-                jobs = min(jobs, max(1, int((ms.ullAvailPhys / 2**30 - 2) / 0.5)))
+                return ms.ullAvailPhys / 2**30, ms.ullTotalPhys / 2**30
         except Exception:
             pass
-    return jobs
+    return 8.0, 16.0
+
+
+def cpu_times() -> tuple[int, int] | None:
+    """(idle, total) CPU time of the whole PC so far, to measure how busy it is between two calls."""
+    if not IS_WINDOWS:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        i, k, u = wintypes.FILETIME(), wintypes.FILETIME(), wintypes.FILETIME()
+        if not ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(i), ctypes.byref(k), ctypes.byref(u)):
+            return None
+        v = lambda ft: (ft.dwHighDateTime << 32) | ft.dwLowDateTime
+        return v(i), v(k) + v(u)  # kernel time includes idle time
+    except Exception:
+        return None
+
+
+def process_memory_gb(pid_handle) -> float:
+    """Working set of a running process in GB (0 when it cannot be read)."""
+    if not IS_WINDOWS or not pid_handle:
+        return 0.0
+    try:
+        import ctypes
+
+        class PMC(ctypes.Structure):
+            _fields_ = [("cb", ctypes.c_ulong), ("PageFaultCount", ctypes.c_ulong),
+                        ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                        ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t)]
+        c = PMC()
+        c.cb = ctypes.sizeof(PMC)
+        if ctypes.windll.psapi.GetProcessMemoryInfo(ctypes.c_void_p(int(pid_handle)), ctypes.byref(c), c.cb):
+            return c.PeakWorkingSetSize / 2**30
+    except Exception:
+        pass
+    return 0.0
+
+
+def pc_profile_file() -> Path | None:
+    if kc_config is not None:
+        try:
+            return kc_config.out() / "pc_profile.json"
+        except Exception:
+            return None
+    return None
+
+
+def scan_game_gb() -> float:
+    """Memory one scanning game took on this PC (the largest seen in the last runs), else the default."""
+    import json
+    f = pc_profile_file()
+    try:
+        v = float(json.loads(f.read_text(encoding="utf-8")).get("scan_game_gb", 0)) if f else 0.0
+    except (OSError, ValueError, TypeError, AttributeError):
+        v = 0.0
+    return v if 0.2 < v < 8 else SCAN_GB_DEFAULT
+
+
+def remember_scan_game_gb(peaks: list[float]) -> None:
+    """Keep what the games of this run took (with a little margin) for the next 'auto' choice."""
+    import json
+    f = pc_profile_file()
+    peaks = [p for p in peaks if 0.1 < p < 16]
+    if not f or not peaks:
+        return
+    try:
+        prof = json.loads(f.read_text(encoding="utf-8")) if f.exists() else {}
+    except (OSError, ValueError):
+        prof = {}
+    prof["scan_game_gb"] = round(max(peaks) * 1.1, 2)
+    prof["measured"] = time.strftime("%Y-%m-%d %H:%M")
+    try:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps(prof, indent=1), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def auto_scan_jobs(explain: bool = False):
+    """How many games scan side by side when --scan-jobs is not given ('Auto'), from what this PC
+    really has: one game per CPU core with two cores left for Windows, the app and you (two threads
+    of one core share its speed, so threads do not count), and only as many games as fit in the free
+    memory, each taking what it took in the last scans here (about 0.8 GB), with 1.5 GB left free.
+    At most 8. During the run a game only starts when that much memory is still free.
+    explain=True: (jobs, one line why)."""
+    cores = physical_cores()
+    free, total = memory_gb()
+    per = scan_game_gb()
+    by_cpu = max(1, cores - 2)
+    by_mem = max(1, int((free - MEM_RESERVE_GB) / per))
+    jobs = max(1, min(8, by_cpu, by_mem))
+    if not explain:
+        return jobs
+    limit = "CPU cores" if by_cpu <= by_mem else "free memory"
+    why = (f"{cores} CPU cores (2 kept free) and {free:.1f} of {total:.0f} GB memory free "
+           f"(~{per:.1f} GB per game): {jobs} at a time, set by the {limit}")
+    return jobs, why
+
+
+DIRECT_GB = 0.7   # memory one direct-read worker takes at most (measured on a 134 MB demo)
+
+
+def _direct_worker(path: str):
+    """One demo read directly (runs in a worker process)."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent / "demoparse"))
+    from scan import direct_scan
+    t0 = time.time()
+    try:
+        return path, direct_scan(path), None, time.time() - t0
+    except Exception as e:  # this demo goes to the UT scan
+        return path, None, f"{type(e).__name__}: {e}"[:300], time.time() - t0
+
+
+def direct_scans(pending: list[Path], args, ut_dir: Path, out: Path) -> set[Path]:
+    """Find the moments by reading the demo files directly (demoparse): the server's messages are in
+    the network data the demo stores, so UT does not have to play it. Several demos at once, one
+    process per core. A demo is only accepted when it was read completely (every package found,
+    nothing unreadable, the recording player identified); anything else goes to the UT scan.
+    Returns the demos done."""
+    import json
+    from concurrent.futures import ProcessPoolExecutor, as_completed
+    try:
+        import numpy  # noqa: F401  (the fast header pass needs it)
+    except ImportError:
+        say("  direct reading needs numpy; scanning in UT instead")
+        return set()
+    # one per CPU core (measured: the threads of one core add nothing, more processes only fight
+    # over memory), one core left for you; and only as many as fit in the free memory
+    free = memory_gb()[0]
+    jobs = max(1, min(len(pending), physical_cores() - 1, int(max(1.0, free - MEM_RESERVE_GB) / DIRECT_GB), 12))
+    os.environ["KC_GAME_DIR"] = str(ut_dir)   # workers look for packages here first
+    t_idx = time.time()
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "demoparse"))
+        import pkgfind
+        n_idx = pkgfind.refresh_now()
+    except Exception as e:
+        say(f"  direct reading not possible ({type(e).__name__}: {e}); scanning in UT instead")
+        return set()
+    if time.time() - t_idx > 3:
+        say(f"  indexed {n_idx} package files for reading demos ({fmt_dur(time.time() - t_idx)}, once)")
+    say(f"Reading {len(pending)} demo(s) directly (no UT needed), {jobs} at a time ...")
+    done: set[Path] = set()
+    t0 = time.time()
+    demo_secs = 0.0
+    by_path = {str(d): d for d in pending}
+    order = sorted(pending, key=lambda d: -d.stat().st_size)   # biggest first
+    try:
+        with ProcessPoolExecutor(max_workers=jobs) as ex:
+            futs = [ex.submit(_direct_worker, str(d)) for d in order]
+            for n, fut in enumerate(as_completed(futs), 1):
+                path, res, err, took = fut.result()
+                d = by_path[path]
+                lines = [f"=== [{n}/{len(pending)}] ===", f"Direct read: {d.name}"]
+                why = err
+                if res is not None and not why:
+                    if res.get("missing_packages"):
+                        why = "packages not found: " + ", ".join(res["missing_packages"][:6])
+                    elif res.get("parse_errors"):
+                        why = f"{res['parse_errors']} part(s) of the demo could not be read"
+                    elif not res.get("hooked"):
+                        why = "the recording player was not found in the demo"
+                if why:
+                    lines.append(f"  not read directly ({why}); it is scanned in UT instead")
+                else:
+                    st, exact = demo_start_exact(d, res.get("total"))
+                    res.update(demo_start=st, demo_start_exact=exact)
+                    spd, src = scan_speed(res, args)
+                    refresh_calls(res["messages"], demo_player(d.name), spd)
+                    (out / (d.stem + ".json")).write_text(json.dumps(res, indent=1), encoding="utf-8")
+                    done.add(d)
+                    demo_secs += res.get("total") or 0
+                    calls = [m for m in res["messages"] if m.get("call") and m.get("own")]
+                    lines.append(f"  {len(res['messages'])} messages, {len(calls)} own announcer calls; "
+                                 f"{fmt_dur(res.get('total') or 0)} of demo in {took:.1f}s "
+                                 f"({(res.get('total') or 0) / max(took, 0.01):.0f}x real time)")
+                    for m in calls:
+                        lines.append(f"    {fmt_dur(m['t'])}  {m['call']:<14} {m['text']}")
+                    lines.append(f"  game speed: {spd:.2f}x ({src})")
+                with SAY_LOCK:
+                    for l in lines:
+                        say(l)
+    except Exception as e:  # the pool itself failed (no processes allowed, ...): UT does the rest
+        say(f"  direct reading stopped ({type(e).__name__}: {e}); the rest is scanned in UT")
+    took = time.time() - t0
+    say(f"Read {len(done)} of {len(pending)} demo(s) directly in {fmt_dur(took)}"
+        + (f" ({demo_secs / took:.0f}x real time)" if demo_secs and took > 0 else "")
+        + (f"; {len(pending) - len(done)} left for the UT scan" if len(done) < len(pending) else ""))
+    return done
 
 
 def run_scans(todo: list[Path], args, ut_dir: Path) -> int:
@@ -2941,11 +3765,6 @@ def run_scans(todo: list[Path], args, ut_dir: Path) -> int:
     import json
     from concurrent.futures import ThreadPoolExecutor, as_completed
     sysdir = ut_system_dir(ut_dir)
-    if not (sysdir / f"{HOOK_CONSOLE.split('.')[0]}.u").exists():
-        say("PROBLEM: UT2VidHook.u is missing in the build. Run the Killcam '99 setup first.")
-        return 1
-    ut_exe = sysdir / "UnrealTournament.exe"
-    win = Win()
     out = args.out / "scans"
     out.mkdir(parents=True, exist_ok=True)
     pending, ok = [], 0
@@ -2962,11 +3781,26 @@ def run_scans(todo: list[Path], args, ut_dir: Path) -> int:
                 ok += 1
                 continue
         pending.append(d)
+    if pending and not getattr(args, "ut_scan", False):
+        got = direct_scans(pending, args, ut_dir, out)
+        ok += len(got)
+        pending = [d for d in pending if d not in got]
     if not pending:
         say(f"Scans finished: {ok}/{len(todo)}. Results in {out}")
         return 0
-    jobs = args.scan_jobs if getattr(args, "scan_jobs", 0) and args.scan_jobs > 0 else auto_scan_jobs()
+    if not hook_built(sysdir):
+        say("PROBLEM: UT2VidHook.u is missing in the build. Run the Killcam '99 setup first.")
+        return 1
+    ut_exe = sysdir / "UnrealTournament.exe"
+    win = Win()
+    if getattr(args, "scan_jobs", 0) and args.scan_jobs > 0:
+        jobs = args.scan_jobs
+    else:
+        jobs, why = auto_scan_jobs(explain=True)
+        say(f"  auto: {why}")
     jobs = max(1, min(jobs, len(pending), 8))
+    per_game = scan_game_gb()
+    args._scan_peaks = []
     args._jobs = jobs
     args.scan_res = (640, 360)
     stop_leftover_ut(sysdir.parent)  # once, before any instance starts (it closes every sandbox UT)
@@ -3003,7 +3837,32 @@ def run_scans(todo: list[Path], args, ut_dir: Path) -> int:
     args._start_gate = threading.Lock() if jobs > 1 else None  # games load one at a time (scan_one)
     t_all = time.time()
 
+    room_note = []
+
+    def wait_for_room() -> None:
+        # a game only starts when the PC still has room for it: memory for one more game, and the
+        # CPU not flat out (other programs). The first game always starts. At most 10 minutes.
+        t0 = time.time()
+        while time.time() - t0 < 600:
+            with slot_lock:
+                running = jobs - len(slots)
+            if running == 0:
+                return
+            free = memory_gb()[0]
+            c1 = cpu_times()
+            time.sleep(1)
+            c2 = cpu_times()
+            busy = 1 - (c2[0] - c1[0]) / max(1, c2[1] - c1[1]) if c1 and c2 else 0.0
+            if free >= per_game + 1.0 and busy < 0.9:
+                return
+            if not room_note:
+                room_note.append(1)
+                say(f"  waiting before starting the next game: {free:.1f} GB memory free, CPU {busy:.0%} busy "
+                    f"(the games already running go on)")
+            time.sleep(2)
+
     def work(i: int, d: Path):
+        wait_for_room()
         with slot_lock:
             slot = slots.pop(0)
         lines: list[str] = []
@@ -3017,16 +3876,20 @@ def run_scans(todo: list[Path], args, ut_dir: Path) -> int:
             if res and res.get("start"):
                 (out / (d.stem + ".json")).write_text(json.dumps(res, indent=1), encoding="utf-8")
             return d, res, lines
+        except Exception as e:
+            # one more try on this slot; the error goes in the report (it used to show as an empty
+            # 'scan failed:' line for some errors)
+            lines.append(f"  problem: {type(e).__name__}: {e}; trying once more ...")
+            time.sleep(3)
+            try:
+                res = scan_one(d, args, exes[slot], sysdir, win, slot, emit)
+            except Exception as e2:
+                raise RuntimeError(f"{type(e2).__name__}: {e2}") from e2
+            if res and res.get("start"):
+                (out / (d.stem + ".json")).write_text(json.dumps(res, indent=1), encoding="utf-8")
+            return d, res, lines
         finally:
-            for f in (sysdir / f"ut2vid_tmp_s{slot}.dem",):
-                for _ in range(10):
-                    try:
-                        f.unlink()
-                        break
-                    except FileNotFoundError:
-                        break
-                    except OSError:
-                        time.sleep(0.5)
+            clear_scan_copies(sysdir)
             with slot_lock:
                 slots.append(slot)
 
@@ -3040,7 +3903,7 @@ def run_scans(todo: list[Path], args, ut_dir: Path) -> int:
                 try:
                     d, res, lines = fut.result()
                 except Exception as e:
-                    say(f"=== [{n}/{len(pending)}] scan failed: {e}")
+                    say(f"=== [{n}/{len(pending)}] scan failed: {type(e).__name__}: {e}")
                     continue
                 if res and res.get("start"):
                     ok += 1
@@ -3072,6 +3935,7 @@ def run_scans(todo: list[Path], args, ut_dir: Path) -> int:
                 (out / (d.stem + ".json")).write_text(json.dumps(res, indent=1), encoding="utf-8")
                 ok += 1
                 demo_secs += res.get("total") or 0
+    remember_scan_game_gb(args._scan_peaks)
     took = time.time() - t_all
     say(f"Scans finished: {ok}/{len(todo)} in {fmt_dur(took)}"
         + (f" ({demo_secs / took:.0f}x real time with {jobs} at a time)" if demo_secs and took > 0 else "")
@@ -3748,52 +4612,118 @@ def marker_runs(ffmpeg: str, video: Path, version: int = 16,
     return [(a, b, c) for a, b, c in runs if b - a >= 1.0]
 
 
-def match_runs(runs: list[tuple[float, float, bool]], durations: list[float]) -> list[tuple[float, float] | None]:
-    """Pair video stretches with parts, in order, by length (a part of d demo seconds is d seconds
-    of video at 1x). A part without a fitting stretch gets None (then only that part uses log timing).
-    An unclosed last stretch (video ended) is cut to the part's length."""
+def match_runs(runs: list[tuple[float, float, bool]], durations: list[float],
+               rates: tuple[float, ...] = (1.0,)) -> list[tuple[float, float] | None]:
+    """Pair video stretches with parts, in order, by length (a part of d demo seconds is d / rate
+    seconds of video, for one of the possible playback rates). A part without a fitting stretch gets
+    None (then only that part uses log timing). An unclosed last stretch (video ended) is cut to the
+    part's length."""
     out: list[tuple[float, float] | None] = [None] * len(durations)
     j = 0
     for i, d in enumerate(durations):
         for k in range(j, len(runs)):
             a, b, closed = runs[k]
             length = b - a
-            if not closed and length > d:
-                b, length = a + d, d
-            if abs(length - d) <= max(1.5, 0.1 * d):
+            if not closed and length > d / min(rates):
+                b, length = a + d / min(rates), d / min(rates)
+            if any(abs(length - d / r) <= max(1.5, 0.1 * d / r) for r in rates):
                 out[i], j = (a, b), k + 1
                 break
     return out
 
 
-# Smoothness check: does the picture keep moving fluidly? A frame that repeats the one before means UT
-# drew no new picture in time (or the capture missed it). Measured on 30 clips: smooth ones repeat at
-# most ~13% of the frames in any moving second, choppy ones 50-85%. A still view is not stutter: the
-# seconds after your own death (until you play again) are left out, and quiet seconds are not judged.
-SMOOTH_REPEAT = 0.05     # mean brightness change (0-255) below which a frame counts as a repeat
-SMOOTH_MOVING = 1.0      # a second is judged only when its new frames change at least this much (median)
-SMOOTH_MAX_SHARE = 0.30  # a moving second with more repeats than this is choppy (under ~2/3 of the frame rate)
+def anchors_rate(anchors: list[tuple[float, float]], rates: tuple[float, ...]) -> float:
+    """Which playback rate (demo seconds per real second) the log lines of one part follow.
+    anchors = [(demo time, clock time the line showed up)]. Lines show up late, never early, so for
+    the right rate the earliest 'clock minus demo time' is the same in the first and the second half."""
+    anchors = [x for x in anchors if x[1] != float("inf")]
+    if len(rates) < 2 or len(anchors) < 4:
+        return rates[0]
+    a = sorted(anchors)
+    if a[-1][0] - a[0][0] < 8:
+        return rates[0]
+    mid = (a[0][0] + a[-1][0]) / 2
+    first, second = [x for x in a if x[0] < mid], [x for x in a if x[0] >= mid]
+    if not first or not second:
+        return rates[0]
+
+    def drift(r):
+        return abs(min(w - t / r for t, w in second) - min(w - t / r for t, w in first))
+    return min(rates, key=drift)
 
 
-def frame_diffs(ffmpeg: str, clip: Path) -> list[tuple[float, float]]:
-    """[(clip time, mean brightness change against the frame before)] for every frame."""
-    r = subprocess.run([ffmpeg, "-hide_banner", "-i", str(clip), "-an", "-vf",
-                        "scale=640:-2,signalstats,metadata=print:key=lavfi.signalstats.YDIF", "-f", "null", "-"],
-                       capture_output=True, text=True, errors="replace",
-                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    return [(float(t), float(v)) for t, v in re.findall(r"pts_time:([\d.]+)\s*\n.*?YDIF=([\d.]+)", r.stderr)]
+# Smoothness check (1.3.2): does the picture keep moving fluidly? A frame that repeats the one before
+# means UT drew no new picture in time. That is only stutter while the CAMERA moves. With a still view
+# (standing, crouching, dead, waiting to respawn) the only things that change are other players and
+# effects, which the server updates 15-40 times a second, so the picture repeats between those updates:
+# that is how UT looks, not stutter (1.3.1 flagged those, and they came out "choppy" the same way every
+# time). So a repeated frame counts as a dropped frame only when the frames right before and right
+# after it show camera motion (a good part of the screen changes). A stall (the game froze while the
+# demo time went on) shows as long runs of repeats between camera motion and is caught the same way.
+SMOOTH_W, SMOOTH_H = 160, 90
+SMOOTH_REPEAT = 0.12     # mean change (0-255, picture at 160x90) below which a frame repeats the one before
+SMOOTH_CAMERA = 0.10     # share of the picture changing by more than 10 levels: the camera moves
+SMOOTH_MAX_SHARE = 0.30  # a second with more dropped frames than this is choppy (under ~2/3 of the frame rate)
+
+
+def frame_feats(ffmpeg: str, clip: Path, fps: float = 60) -> list[tuple[float, float, float]]:
+    """[(clip time, mean change, share of the picture changed)] for every frame against the one before."""
+    import numpy as np
+    try:
+        r = subprocess.run([ffmpeg, "-hide_banner", "-nostats", "-loglevel", "info", "-i", str(clip), "-an", "-sn",
+                            "-vf", f"scale={SMOOTH_W}:{SMOOTH_H}:flags=area,format=gray,showinfo",
+                            "-f", "rawvideo", "-"], capture_output=True,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except OSError:
+        return []
+    size = SMOOTH_W * SMOOTH_H
+    n = len(r.stdout) // size
+    if n < 2:
+        return []
+    ts = [float(x) for x in re.findall(r"pts_time:\s*([\d.]+)", r.stderr.decode("utf-8", "replace"))]
+    if len(ts) != n:
+        ts = [i / fps for i in range(n)]
+    f = np.frombuffer(r.stdout[:n * size], np.uint8).reshape(n, SMOOTH_H, SMOOTH_W)
+    out = []
+    for s in range(1, n, 600):  # in blocks: a long recording does not need all frames in memory twice
+        a = f[s - 1:s + 600].astype(np.int16)
+        d = np.abs(np.diff(a, axis=0))
+        mad = d.mean(axis=(1, 2))
+        share = (d > 10).mean(axis=(1, 2))
+        out += [(ts[s + i], float(mad[i]), float(share[i])) for i in range(len(mad))]
+    return out
+
+
+def dropped_frames(fr: list[tuple[float, float, float]]) -> list[bool]:
+    """Which frames are dropped: repeats with camera motion right before and right after them."""
+    n = len(fr)
+    rep = [m < SMOOTH_REPEAT for _t, m, _s in fr]
+    cam = [s >= SMOOTH_CAMERA for _t, _m, s in fr]
+    drop = [False] * n
+    i = 0
+    while i < n:
+        if not rep[i]:
+            i += 1
+            continue
+        j = i
+        while j < n and rep[j]:
+            j += 1
+        if i > 0 and j < n and cam[i - 1] and cam[j]:
+            for k in range(i, j):
+                drop[k] = True
+        i = j
+    return drop
 
 
 def frame_check(ffmpeg: str, clip: Path, fps: float, skip: list[tuple[float, float]] = ()) -> dict | None:
     """Where a clip stutters. skip = [(from, to)] clip seconds not to judge (you are dead there).
-    Returns {ok, worst (share of repeats), at, bad [(from, to, share)]} or None if it cannot be read."""
-    import statistics
-    fr = frame_diffs(ffmpeg, clip)
+    Returns {ok, worst (share of dropped frames), at, bad [(from, to, share)]} or None if it cannot be read."""
+    fr = frame_feats(ffmpeg, clip, fps)
     if len(fr) < 30:
         return None
     n = len(fr)
-    rep = [v < SMOOTH_REPEAT for _t, v in fr]
-    off = [any(a <= t <= b for a, b in skip) for t, _v in fr]
+    drop = dropped_frames(fr)
+    off = [any(a <= t <= b for a, b in skip) for t, _m, _s in fr]
     step = max(1, int(round(fps / 4)))
     worst, at, bad = 0.0, None, []
     for s0 in range(0, n, step):
@@ -3803,10 +4733,7 @@ def frame_check(ffmpeg: str, clip: Path, fps: float, skip: list[tuple[float, flo
         idx = [x for x in range(s0, min(n, s0 + int(fps * 1.5))) if fr[x][0] < t0 + 1.0 and not off[x]]
         if len(idx) < fps / 2:
             continue
-        fresh = [fr[x][1] for x in idx if not rep[x]]
-        if len(fresh) < 6 or statistics.median(fresh) < SMOOTH_MOVING:
-            continue
-        share = 1 - len(fresh) / len(idx)
+        share = sum(drop[x] for x in idx) / len(idx)
         if share > worst:
             worst, at = share, round(t0, 2)
         if share >= SMOOTH_MAX_SHARE:
@@ -3817,15 +4744,17 @@ def frame_check(ffmpeg: str, clip: Path, fps: float, skip: list[tuple[float, flo
     return {"ok": not bad, "worst": round(worst, 3), "at": at, "bad": bad}
 
 
-def death_spans(messages: list[dict], t_s: float, t_e: float) -> list[tuple[float, float]]:
+def death_spans(messages: list[dict], t_s: float, t_e: float, rate: float = 1.0) -> list[tuple[float, float]]:
     """Clip seconds (clip starts at demo time t_s) in which you are dead: from 'You were killed by'
-    (Botpack VictimMessage) until your next own message, at most 8 s."""
+    (Botpack VictimMessage) until your next own message, at most 8 s. rate: demo seconds per video
+    second (the game speed: a 'hardcore' server runs 1.1 demo seconds in one real second)."""
+    rate = rate if rate and 0.5 < rate < 3 else 1.0
     own = sorted(m["t"] for m in messages if m.get("recorder"))
     out = []
     for m in messages:
         if m["class"].lower().endswith("victimmessage") and t_s - 8 <= m["t"] <= t_e:
             nxt = next((o for o in own if o > m["t"] + 0.5), m["t"] + 8)
-            out.append((m["t"] - t_s - 0.3, min(nxt, m["t"] + 8) - t_s))
+            out.append(((m["t"] - t_s) / rate - 0.3, (min(nxt, m["t"] + 8) - t_s) / rate))
     return out
 
 
@@ -3842,8 +4771,9 @@ def clip_death_spans(clip: Path) -> list[tuple[float, float]]:
             x = next(x for x in json.loads(f.read_text(encoding="utf-8"))
                      if Path(x.get("file", "")).name.lower() == Path(clip).name.lower())
             scan = json.loads((base / "scans" / (Path(x["origin"]).stem + ".json")).read_text(encoding="utf-8"))
-            return death_spans(scan["messages"], *x["part"])
-        except (StopIteration, OSError, ValueError, KeyError, TypeError):
+            rate = x.get("rate") or 1.0  # clips from before 1.3.2 were cut at 1.0
+            return death_spans(scan["messages"], x["part"][0], x["part"][1], rate)
+        except (StopIteration, OSError, ValueError, KeyError, TypeError, IndexError):
             return []
     return []
 
@@ -3893,12 +4823,18 @@ def check_clip(ffmpeg: str, clip: Path, tpl: dict, expected: list[tuple[float, s
 
 
 def choppy_score(fc: dict | None) -> float:
-    """How badly a clip stutters: seconds of stutter weighted by how many frames repeat."""
+    """How badly a clip stutters: seconds of stutter weighted by how many frames drop."""
     return sum((b - a) * sh for a, b, sh in fc["bad"]) if fc else 0.0
 
 
+def take_badness(c: dict) -> tuple:
+    """Order of two recordings of one part: a stalled one is always worse than one that played
+    through; then the one that stutters less wins."""
+    return (bool(c.get("stalled")), choppy_score(c.get("fc")))
+
+
 def save_part_clip(args, demo: Path, dst: Path, t_s: float, t_e: float, label: str, names, t_call: float,
-                   verdict: list[str], timing: str, choppy: bool) -> str:
+                   verdict: list[str], timing: str, choppy: bool, rate: float = 1.0) -> str:
     """A part's clip is final: note it as done, write its check and add it to the clip list."""
     with open(parts_ledger(args), "a", encoding="utf-8") as fl:
         fl.write(f"{demo.name}\t{t_s:.2f}\t{t_e:.2f}\t{label}\t{dst.name}\n")
@@ -3909,12 +4845,19 @@ def save_part_clip(args, demo: Path, dst: Path, t_s: float, t_e: float, label: s
     add_to_index(args, dst, source="demo", origin=demo.name, category=clip_category(names),
                  labels=[display(x) for x in names], t_call=t_call, part=[t_s, t_e],
                  check="; ".join(verdict), warn=any(v.startswith("CHECK") for v in verdict),
-                 timing=timing, choppy=choppy)
+                 timing=timing, choppy=choppy, rate=round(rate, 4))
     return f"{demo.name}\t{fmt_dur(t_call)}\t{label}\tgame message, part {fmt_dur(t_s)}-{fmt_dur(t_e)}"
 
 
+def problem_text(c: dict, fps: float) -> str:
+    """What is wrong with a held recording, for the clip's check line."""
+    if c.get("stalled"):
+        return f"CHECK: the game stalled while recording ({c['stalled']})"
+    return choppy_text(c["fc"], fps) if c.get("fc") else ""
+
+
 def keep_held_choppy(args, c: dict, why: str) -> None:
-    """A choppy part that could not be recorded again: keep its first recording, flagged."""
+    """A choppy or stalled part that could not be recorded again: keep its first recording, flagged."""
     try:
         c["dst"].parent.mkdir(parents=True, exist_ok=True)
         os.replace(c["file"], c["dst"])
@@ -3924,15 +4867,22 @@ def keep_held_choppy(args, c: dict, why: str) -> None:
     c["resolved"] = True
     say(f"  {c['dst'].name}: {why}; the first recording is kept")
     save_part_clip(args, c["demo"], c["dst"], c["t_s"], c["t_e"], c["label"], c["names"], c["t_call"],
-                   c["verdict"] + [choppy_text(c["fc"], args.fps)], c["timing"], True)
+                   c["verdict"] + [problem_text(c, args.fps)], c["timing"], True, c.get("rate", 1.0))
 
 
 def cut_parts(ffmpeg: str, video: Path, audio: Path | None, audio_offset: float, parts, seen,
-              video_epoch: float, demo: Path, args, enc_args, tpl: dict | None = None) -> list[Path]:
+              video_epoch: float, demo: Path, args, enc_args, tpl: dict | None = None,
+              broken: str | None = None, minimised_at: list[float] = ()) -> list[Path]:
     """Cut each recorded part out of the recording. Where each part is in the video comes from the
-    add-on's corner marker (green while a part plays). Only if that cannot be read, the log is used:
-    'SEGMENT START n t=..' / 'SEGMENT END n t=..' with the smallest 'wall clock minus demo time'
-    (log lines can arrive seconds late, so that is a few seconds off at worst)."""
+    add-on's corner marker (magenta while no part plays). Only if that cannot be read, the log is used:
+    'SEGMENT START n t=..' / 'SEGMENT END n t=..' with the earliest arriving line (log lines can
+    arrive seconds late, so that is a few seconds off at worst).
+    Demo time can run faster than the clock (a 'hardcore' server's game speed: 1.1 demo seconds per
+    real second) or not, also within one demo; each part's rate is measured (marker length, else its
+    log lines) and demo seconds are turned into video seconds with it.
+    broken: the whole recording is bad (the game stopped drawing); every part is recorded again.
+    minimised_at: clock times at which the game window was found minimised (and put back): the parts
+    playing then are recorded again."""
     clip_dir = clip_dirs(args.out)["clips"]
     out = []
     player = demo_player(demo.name)
@@ -3940,6 +4890,13 @@ def cut_parts(ffmpeg: str, video: Path, audio: Path | None, audio_offset: float,
     scan_msgs = None  # the demo's saved scan, to know when you are dead (a still view is not stutter)
     version = max([int(m.group(1)) for _w, l in seen for m in [re.search(r"SCAN START .*version=(\d+)", l)] if m]
                   or [15])
+    tds = [float(m.group(1)) for _w, l in seen for m in [re.search(r"UT2VID PROGRESS .*?td=([\d.]+)", l)] if m]
+    tds = [x for x in tds if 0.5 < x < 3]
+    td = sorted(tds)[len(tds) // 2] if tds else (getattr(args, "speeds", {}).get(demo.name) or 1.0)
+    # How fast demo time runs against the clock while a part plays: seen both ways on the same demo,
+    # 1.0 (the demo's clock is real time) and the game speed (1.1 on 'hardcore' servers). So each part
+    # is measured: by the length of its corner-marker stretch, else by its log lines.
+    rates = (1.0,) if abs(td - 1.0) < 0.02 else (1.0, round(td, 4))
     # 1. what the log says about each part: demo start/end, log-timed video position, live messages
     info: dict[int, dict] = {}
     for n in range(len(parts)):
@@ -3948,22 +4905,23 @@ def cut_parts(ffmpeg: str, video: Path, audio: Path | None, audio_offset: float,
             continue
         i_end = next((i for i, (_w, l) in enumerate(seen) if i > i_start and
                       (f"UT2VID SEGMENT END n={n} " in l or "UT2VID SEEK " in l or "SCAN END" in l)), len(seen))
+        ended = i_end < len(seen) and f"UT2VID SEGMENT END n={n} " in seen[i_end][1]
         t_s = float(re.search(r" t=([-\d.]+)", seen[i_start][1]).group(1))
         anchors, t_e, live = [], t_s, []
         for w, l in seen[i_start:i_end + 1]:
             m = re.search(r"UT2VID (?:MSG|PROGRESS|SEGMENT (?:START|END) n=\d+) t=([-\d.]+)", l)
             if m and float(m.group(1)) >= t_s - 0.01:
                 t = float(m.group(1))
-                anchors.append((t, w - t))
+                anchors.append((t, w))
                 t_e = max(t_e, t)
             if "UT2VID MSG" in l:
                 live += parse_scan_log(l, player)["messages"]
         if anchors:
-            info[n] = {"t_s": t_s, "t_e": t_e, "anchors": anchors, "live": live}
+            info[n] = {"t_s": t_s, "t_e": t_e, "anchors": anchors, "live": live, "ended": ended}
     # 2. where each part is in the video: the corner marker, matched per part
     started = sorted(info)
     runs = marker_runs(ffmpeg, video, version)
-    matched = match_runs(runs, [info[n]["t_e"] - info[n]["t_s"] for n in started])
+    matched = match_runs(runs, [info[n]["t_e"] - info[n]["t_s"] for n in started], rates)
     pos = {n: r for n, r in zip(started, matched) if r}
     if started and len(pos) == len(started):
         say(f"  corner marker found for all {len(started)} part(s): frame exact cuts")
@@ -3978,17 +4936,38 @@ def cut_parts(ffmpeg: str, video: Path, audio: Path | None, audio_offset: float,
         t_s, t_e, anchors, live = info[n]["t_s"], info[n]["t_e"], info[n]["anchors"], info[n]["live"]
         live = [x for x in refresh_calls(live, player, getattr(args, "speeds", {}).get(demo.name))
                 if x["own"] and x["call"]]
+        stalled = broken
         if n in pos:
             va, vb = pos[n]
             if version >= 16:
                 va, vb = va + 0.02, vb - 0.02   # stay clear of the frames where the square comes and goes
             length = vb - va
-            if abs(length - (t_e - t_s)) > 1.5:
+            rate = min(rates, key=lambda r: abs(length - (t_e - t_s) / r))
+            want = (t_e - t_s) / rate  # seconds of video this part should be
+            if abs(length - want) > max(1.5, 0.08 * want):
                 say(f"  part {n + 1}: NOTE {length:.1f}s of video for {t_e - t_s:.1f}s of demo "
-                    f"(playback {(t_e - t_s) / max(length, 0.1):.2f}x)")
+                    f"(expected {want:.1f}s)")
+                stalled = stalled or f"{length:.0f}s of video for {want:.0f}s of play"
         else:
-            va = t_s + min(o for _t, o in anchors) - video_epoch
-            length = t_e - t_s
+            rate = anchors_rate(anchors, rates)
+            want = (t_e - t_s) / rate
+            va = min(w - (t - t_s) / rate for t, w in anchors) - video_epoch
+            length = want
+        # the game kept up? demo time against the clock while the part played, and a part that
+        # ran on past its end (the add-on never saw the end: the game hardly ran)
+        timed = [x for x in anchors if x[1] != float("inf")]
+        if not timed:
+            say(f"  part {n + 1}: no timing from the game's log; skipped")
+            continue
+        if len(timed) >= 2:
+            (t0, w0), (t1, w1) = min(timed), max(timed)
+            if t1 - t0 >= 5 and (w1 - w0) > 1.3 * (t1 - t0) / rate + 2:
+                stalled = stalled or f"{(t1 - t0) / rate:.0f}s of play took {w1 - w0:.0f}s"
+        if not info[n]["ended"] and t_e - t_s > (b - a) + 5:
+            stalled = stalled or "the part did not end where it should"
+        w_lo, w_hi = min(w for _t, w in timed), max(w for _t, w in timed)
+        if any(w_lo - 2 <= m <= w_hi + 2 for m in minimised_at):
+            stalled = stalled or "the UT window was minimised"
         if va < 0:
             length += va
             va = 0.0
@@ -4001,53 +4980,66 @@ def cut_parts(ffmpeg: str, video: Path, audio: Path | None, audio_offset: float,
         say(f"  part {n + 1}: demo {fmt_dur(t_s)}-{fmt_dur(t_e)} -> {label}"
             + (f"  (seen while recording: {', '.join(got)})" if got else "  (call not seen again while recording)"))
         dst = part_clip_path(demo, (a, b, names, t_call), args)
-        if cut_span(ffmpeg, video, va, length, dst, enc_args, audio, audio_offset, args.format,
-                    cover_marker=version < 16 or n not in pos):
-            out.append(dst)
-            # quality check: are the announcer calls where they belong, and is the picture smooth?
-            verdict = []
-            if tpl:
-                heard, total, detail = check_clip(ffmpeg, dst, tpl, [(x["t"] - t_s, x["call"]) for x in live])
-                if total:
-                    verdict.append(f"calls heard at the right moment {heard}/{total}")
-                    if heard * 2 < total:
-                        verdict.append("CHECK: most calls not heard where expected, the cut may be off")
-            if scan_msgs is None:
-                scan_msgs = (load_scan(demo, args) or {}).get("messages") or []
-            fc = frame_check(ffmpeg, dst, args.fps, death_spans(scan_msgs or info[n]["live"], t_s, t_e))
-            timing = "marker" if n in pos else "log"
-            key = (demo.name, round(t_call, 2))
-            prev = getattr(args, "choppy_prev", {}).get(key)
-            choppy = fc is not None and not fc["ok"]
-            if choppy and prev is None and getattr(args, "smooth_retry", True) and not getattr(args, "power", False):
-                # hold it back: recorded again at the end of the queue, with more power
-                hold = args.out / "_work" / "choppy" / dst.name
-                hold.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(dst, hold)
-                args.choppy.append({"demo": demo, "part": parts[n], "file": hold, "dst": dst, "fc": fc, "t_s": t_s,
-                                    "t_e": t_e, "label": label, "names": names, "t_call": t_call,
-                                    "verdict": verdict, "timing": timing})
-                say(f"    check: {choppy_text(fc, args.fps)}; recorded again at the end of the queue")
-                continue
-            if prev is not None:
-                prev["resolved"] = True
-                if choppy and prev["fc"] and choppy_score(prev["fc"]) < choppy_score(fc):
-                    os.replace(prev["file"], dst)  # the first recording was smoother: keep that one
-                    in_demo = same_spots(prev["fc"], fc, prev["t_s"], t_s)
-                    fc, t_s, t_e, verdict, timing = prev["fc"], prev["t_s"], prev["t_e"], prev["verdict"], prev["timing"]
-                else:
-                    in_demo = choppy and same_spots(prev["fc"], fc, prev["t_s"], t_s)
-                    try:
-                        prev["file"].unlink()
-                    except OSError:
-                        pass
+        if not cut_span(ffmpeg, video, va, length, dst, enc_args, audio, audio_offset, args.format,
+                        cover_marker=version < 16 or n not in pos):
+            continue
+        out.append(dst)
+        # quality check: are the announcer calls where they belong, and is the picture smooth?
+        verdict = []
+        if tpl:
+            heard, total, detail = check_clip(ffmpeg, dst, tpl, [((x["t"] - t_s) / rate, x["call"]) for x in live])
+            if total:
+                verdict.append(f"calls heard at the right moment {heard}/{total}")
+                # small calls (Double Kill, Killing Spree) often drown in gunfire: tested on 1.3.2
+                # clips, no shift made more of them heard. The cut is off only when the call the clip
+                # is about (the calls it is named after) is not heard either.
+                main = ([d for d in detail if d[1] in map(base_name, names)]
+                        or [d for d in detail if abs(d[0] - (t_call - t_s) / rate) <= 0.6])
+                # a capture run is named after no call: its kills' small calls alone can't say the cut is off
+                if heard * 2 < total and main and not any(d[2] is not None for d in main):
+                    verdict.append("CHECK: most calls not heard where expected, the cut may be off")
+        if scan_msgs is None:
+            scan_msgs = (load_scan(demo, args) or {}).get("messages") or []
+        fc = frame_check(ffmpeg, dst, args.fps, death_spans(scan_msgs or info[n]["live"], t_s, t_e, rate))
+        timing = "marker" if n in pos else "log"
+        key = (demo.name, round(t_call, 2))
+        prev = getattr(args, "choppy_prev", {}).get(key)
+        choppy = fc is not None and not fc["ok"]
+        cur = {"fc": fc, "stalled": stalled}
+        if (choppy or stalled) and prev is None and getattr(args, "smooth_retry", True) \
+                and not getattr(args, "power", False):
+            # hold it back: recorded again at the end of the queue, with more power
+            hold = args.out / "_work" / "choppy" / dst.name
+            hold.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(dst, hold)
+            args.choppy.append({"demo": demo, "part": parts[n], "file": hold, "dst": dst, "fc": fc, "t_s": t_s,
+                                "t_e": t_e, "label": label, "names": names, "t_call": t_call,
+                                "verdict": verdict, "timing": timing, "stalled": stalled, "rate": rate})
+            say(f"    check: {problem_text(cur, args.fps)}; recorded again at the end of the queue")
+            continue
+        both = False
+        if prev is not None:
+            prev["resolved"] = True
+            both = choppy and bool(prev.get("fc")) and not prev["fc"]["ok"]
+            if take_badness(prev) < take_badness(cur):
+                os.replace(prev["file"], dst)  # the first recording was better: keep that one
+                say("    the first recording was better; that one is kept")
+                fc, t_s, t_e, verdict, timing = prev["fc"], prev["t_s"], prev["t_e"], prev["verdict"], prev["timing"]
+                stalled, rate = prev.get("stalled"), prev.get("rate", rate)
+                choppy = fc is not None and not fc["ok"]
             else:
-                in_demo = False
-            if choppy:
-                verdict.append(choppy_text(fc, args.fps) + (" (the stutter is in the demo itself)" if in_demo else ""))
-            elif fc is not None:
-                verdict.append("smooth" + (" on the second recording" if prev is not None else ""))
-            events.append(save_part_clip(args, demo, dst, t_s, t_e, label, names, t_call, verdict, timing, choppy))
+                try:
+                    prev["file"].unlink()
+                except OSError:
+                    pass
+        if stalled:
+            verdict.append(problem_text({"stalled": stalled}, args.fps))
+        if choppy:
+            verdict.append(choppy_text(fc, args.fps) + (" (both recordings)" if both else ""))
+        elif fc is not None and not stalled:
+            verdict.append("smooth" + (" on the second recording" if prev is not None else ""))
+        events.append(save_part_clip(args, demo, dst, t_s, t_e, label, names, t_call, verdict, timing,
+                                     choppy or bool(stalled), rate))
     if events:
         clip_dir.mkdir(parents=True, exist_ok=True)
         with open(ledger_dir(args) / "events.txt", "a", encoding="utf-8") as f:
@@ -4126,7 +5118,7 @@ def rerecord_choppy(args, ut_exe: Path, sysdir: Path, extra_dirs: list[Path], ff
     by_demo: dict[Path, list[dict]] = {}
     for c in held:
         by_demo.setdefault(c["demo"], []).append(c)
-    say(f"=== Recording {len(held)} choppy moment(s) again, full power ===")
+    say(f"=== Recording {len(held)} choppy or stalled moment(s) again, full power ===")
     say("  The game comes to the front for this; it gets the most of your PC until it is done.")
     saved = (args.settle, args.background, args.power)
     args.settle, args.background, args.power = args.settle + 3, False, True
@@ -4294,6 +5286,7 @@ def convert_one(demo: Path, args, ut_exe: Path, sysdir: Path, extra_dirs: list[P
         reason = None
         last_status = 0.0
         last_check, pend = 0.0, []
+        minimised: list[float] = []  # clock times the game window was found minimised
         while reason is None:
             time.sleep(0.25)  # the add-on's log lines are timed by when they show up here
             if args.hook:
@@ -4328,6 +5321,11 @@ def convert_one(demo: Path, args, ut_exe: Path, sysdir: Path, extra_dirs: list[P
                     held_since = time.time()
                 if held_since and not locked and time.time() - held_since > 30:
                     reason = "UT released the demo file"
+            if args.background and win.keep_visible(hwnd):
+                minimised.append(time.time())
+                if len(minimised) == 1:
+                    say("  the UT window was minimised: put back (a minimised game stops drawing; "
+                        "leave it open behind your windows)")
             if time.time() - last_status > 60:
                 last_status = time.time()
                 say(f"  ... {fmt_dur(el)} recorded" + (f" of ~{fmt_dur(est)}" if est else ""))
@@ -4344,6 +5342,13 @@ def convert_one(demo: Path, args, ut_exe: Path, sysdir: Path, extra_dirs: list[P
         if acap:
             acap.stop()
         shutdown_ut(ut, win, hwnd)
+        # UT writes its log in blocks: the last lines (often the end of the last part, when the demo
+        # ended) only reach the file when the game closes. They count for demo times only, not for
+        # timing (their clock time is unknown: inf).
+        try:
+            seen += [(float("inf"), l) for l in watcher.poll() if "UT2VID " in l]
+        except Exception:
+            pass
         if not vid_tmp.exists() or vid_tmp.stat().st_size < 10_000:
             say("  ERROR: no video was produced. ffmpeg said:")
             for l in vcap.stderr_tail:
@@ -4360,30 +5365,52 @@ def convert_one(demo: Path, args, ut_exe: Path, sysdir: Path, extra_dirs: list[P
         elif acap and acap.error:
             say(f"  WARNING: {acap.error}  (video will have no sound)")
         say(f"  muxing (audio offset {offset:+.3f}s) -> {final.name}")
+        # the game drew (and the capture got) a picture all the time? A stalled or minimised game
+        # gives far fewer seconds of video than were recorded: every part of it is recorded again
+        broken = None
+        vid_secs = media_duration(ffmpeg, vid_tmp)
+        cap_secs = rec_secs + args.tail
+        if vid_secs is not None and cap_secs > 20 and vid_secs < 0.85 * cap_secs - 2:
+            broken = f"{vid_secs:.0f}s of video for {cap_secs:.0f}s of recording"
+            say(f"  WARNING: only {broken}: the game stalled or was minimised")
         if parts and (args.clips_only or args.clips):
-            clips = cut_parts(ffmpeg, vid_tmp, audio, offset, parts, seen, video_epoch, demo, args,
-                              clip_encoder_args(enc_args, args.clip_quality),
-                              demo_templates(args.templates, sysdir.parent, demo) if args.templates else None)
-            held = sum(1 for c in args.choppy if c["demo"] == demo and not c.get("resolved"))
-            say(f"  {len(clips) - held} of {len(parts)} part(s) saved" + (f" in {clips[0].parent}" if clips else "")
-                + (f"; {held} choppy one(s) are recorded again at the end of the queue" if held else ""))
-            ok = True
-            if held:
-                pass  # the end-of-queue pass marks the demo done once those are settled
-            elif len(clips) == len(parts):
-                f = clips_done_file(args)
-                f.parent.mkdir(parents=True, exist_ok=True)
-                with open(f, "a", encoding="utf-8") as fh:
-                    fh.write(demo.name + "\n")
+            def finish(tag: str = "") -> None:
+                if tag:
+                    _TL.prefix, _TL.low = tag, True
+                try:
+                    clips = cut_parts(ffmpeg, vid_tmp, audio, offset, parts, seen, video_epoch, demo, args,
+                                      clip_encoder_args(enc_args, args.clip_quality),
+                                      demo_templates(args.templates, sysdir.parent, demo) if args.templates else None,
+                                      broken=broken, minimised_at=minimised)
+                    held = sum(1 for c in args.choppy if c["demo"] == demo and not c.get("resolved"))
+                    say(f"  {len(clips) - held} of {len(parts)} part(s) saved" + (f" in {clips[0].parent}" if clips else "")
+                        + (f"; {held} choppy or stalled one(s) are recorded again at the end of the queue" if held else ""))
+                    ok = True
+                    if held:
+                        pass  # the end-of-queue pass marks the demo done once those are settled
+                    elif len(clips) == len(parts):
+                        f = clips_done_file(args)
+                        f.parent.mkdir(parents=True, exist_ok=True)
+                        with open(f, "a", encoding="utf-8") as fh:
+                            fh.write(demo.name + "\n")
+                    else:
+                        say("  not every part made it; this demo is tried again on the next run")
+                    if not args.keep_work:
+                        for f in (vid_tmp, wav_tmp):
+                            try:
+                                f.unlink()
+                            except OSError:
+                                pass
+                    say("  done (parts only)")
+                finally:
+                    _TL.prefix, _TL.low = "", False
+            if getattr(args, "choppy_prev", None) or getattr(args, "no_pipeline", False):
+                finish()   # a moment recorded again is compared right away
             else:
-                say("  not every part made it; this demo is tried again on the next run")
-            if not args.keep_work:
-                for f in (vid_tmp, wav_tmp):
-                    try:
-                        f.unlink()
-                    except OSError:
-                        pass
-            say("  done (parts only)")
+                tag = f"[{demo.stem[-24:]}] "
+                say(f"  cutting and checking {len(parts)} clip(s) while the next demo records (lines marked {tag.strip()})")
+                fut = finisher(args).submit(finish, tag)
+                args._finishing.append(fut)
             return True
         if args.clips_only and audio is not None:
             # Only clips wanted: detect on the recorded sound and cut straight from the
@@ -5063,6 +6090,21 @@ def build_parser() -> argparse.ArgumentParser:
                     help="also clip calls the sound detection heard but the game showed no message for")
     ap.add_argument("--scan-speed", type=float, default=40.0,
                     help="Killcam '99 scans: demo speed (udemo slomo), default 40x real time")
+    ap.add_argument("--caprun-min", type=float, default=0.0,
+                    help="clip your capture runs that score at least this much (see capture_runs; 0 = off, the app uses 7)")
+    ap.add_argument("--capmulti-on", default="",
+                    help="clip your captures with a multi kill matching this in the sequence (regular expression; empty = off)")
+    ap.add_argument("--capmulti-lead", type=float, default=20.0,
+                    help="the sequence of --capmulti-on starts this many seconds before you take the flag (default 20)")
+    ap.add_argument("--capmulti-only", action="store_true",
+                    help="only the captures of --capmulti-on make a clip, nothing else")
+    ap.add_argument("--rush-kills", type=int, default=0,
+                    help="clip stretches with at least this many kills within --rush-window seconds (0 = off, the app uses 8)")
+    ap.add_argument("--rush-window", type=float, default=20.0, help="seconds for --rush-kills (default 20)")
+    ap.add_argument("--no-pipeline", action="store_true",
+                    help="cut and check each demo's clips before recording the next one (the old way; slower)")
+    ap.add_argument("--ut-scan", action="store_true",
+                    help="find the moments by playing every demo in UT (the old way) instead of reading the demo files directly")
     ap.add_argument("--scan-jobs", type=int, default=0,
                     help="Killcam '99 scans: how many UT instances scan side by side (default: auto, up to 4; 1 = one at a time)")
     ap.add_argument("--part-before", type=float, default=8.0,
@@ -5200,7 +6242,7 @@ def _main() -> int:
         if not args.demos:
             args.demos = [load_settings().get("demo_folder") or str(here.parent)]
         if not args.import_from:
-            args.import_from = [str(p) for p in package_sources()]
+            args.import_from = [(str(p), why) for p, why in package_donors()]
     if args.obs is not None or args.obs_file:
         args.obs = args.obs or ""
         return obs_mode_entry(args, here, SANDBOX is not None)
@@ -5455,9 +6497,12 @@ def _main() -> int:
                 failed += 1
                 say(f"  ERROR: {e}")
             time.sleep(2)
+        wait_finishing(args, "their results decide what is recorded again")
         rerecord_choppy(args, ut_exe, sysdir, extra_dirs, ffmpeg, enc_args, win, res)
     except KeyboardInterrupt:
         say("Aborted by user.")
+    finally:
+        wait_finishing(args)
     say(f"Finished: {done} converted, {failed} failed. Videos are in {args.out}")
     if new_clips_this_run(args):
         offer_review(args)

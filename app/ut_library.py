@@ -8,6 +8,8 @@ order the converter looks in them:
     2  the base pack that ships with Killcam '99    packs\\base\\Cache\\<GUID>.uxx + cache.ini
     3  your package folders (Packages page)          only read, never copied
     4  packages found online                         packs\\downloads\\Cache\\<GUID>.uxx + cache.ini
+    5  other UT folders on this PC                   the one your copy came from, the Desktop's, the
+                                                     registry's, the whole-PC search's: only read
 
 Nothing is copied to build the index. When a demo needs a package, the converter copies that
 one version into the game folder's Cache (UT's own format) and nothing else.
@@ -21,6 +23,7 @@ a pack: players install UT itself with the OldUnreal installer.
     py ut_library.py build      refresh the index (game folder, packs, your package folders)
     py ut_library.py basepack   DEST    make the base pack to ship (what the demos need)
     py ut_library.py fetch      [--guid G ...] [--retry]  look online for missing versions
+    py ut_library.py find-installs   search every drive for UT folders (remembered in settings)
     py ut_library.py stats
 """
 from __future__ import annotations
@@ -47,7 +50,9 @@ PKG_EXTS = {".u": "code", ".unr": "map", ".utx": "textures", ".uax": "sounds", "
 SUBDIRS = ("System", "System64", "Maps", "Textures", "Sounds", "Music")
 SKIP = re.compile(r"^(ut2vid|UT2VidHook)", re.I)   # our own add-on and temporary files
 VERSION = 2   # 2: an index of where packages are (1 copied everything into library\Cache)
-KIND_LABEL = {"game": "Game folder", "base": "Base pack", "folder": "Your folder", "download": "Found online"}
+KIND_LABEL = {"game": "Game folder", "base": "Base pack", "folder": "Your folder", "download": "Found online",
+              "install": "Other UT folder"}
+KINDS = ["game", "base", "folder", "download", "install"]   # the index's lookup order (CSV and page use it too)
 
 
 def say(msg: str) -> None:
@@ -312,7 +317,8 @@ def write_csv(cat: dict) -> None:
 # --------------------------------------------------------------------------------------
 
 def roots_to_read() -> list[dict]:
-    """[{path, kind}] in lookup order: game folder, base pack, your folders, packages found online."""
+    """[{path, kind, why}] in lookup order: game folder, base pack, your folders, packages found online,
+    other UT folders on this PC (kc_config.ut_installs; only read)."""
     st = cfg.load()
     out = []
     g = cfg.game()
@@ -324,18 +330,40 @@ def roots_to_read() -> list[dict]:
         out.append({"path": f, "kind": "folder"})
     if (cfg.DOWNLOADS / "Cache" / "cache.ini").exists():
         out.append({"path": str(cfg.DOWNLOADS), "kind": "download"})
+    try:
+        for p, why in cfg.ut_installs():
+            out.append({"path": str(p), "kind": "install", "why": why})
+    except Exception as e:  # never let the search for other folders break the index
+        say(f"  (other UT folders skipped: {e})")
     return out
 
 
 def entries_of(root: Path) -> list[tuple[Path, str, bool]]:
     """(file, real file name, came from a cache folder) for every package in one place."""
     out = [(p, n, True) for p, n in cache_entries(root)]
+    for cd in ini_cache_dirs(root):  # a CachePath= outside the usual Cache folder
+        if (cd / "cache.ini").exists() and cd.parent != root:
+            out += [(p, n, True) for p, n in cache_entries(cd.parent) if p.parent == cd]
     if (root / "cache.ini").exists():  # the folder itself is a cache folder
         out += [(p, n, True) for p, n in cache_entries(root.parent) if p.parent == root]
     if is_ut_root(root):
         out += [(p, n, False) for p, n in folder_entries(root)]
     elif not (root / "Cache" / "cache.ini").exists():
         out += [(p, n, False) for p, n in loose_entries(root)]
+    return out
+
+
+def ini_cache_dirs(root: Path) -> list[Path]:
+    """The cache folders a UT folder's own UnrealTournament.ini names (CachePath=)."""
+    out = []
+    for sub in ("System64", "System"):
+        ini = root / sub / "UnrealTournament.ini"
+        try:
+            text = ini.read_text(encoding="latin-1", errors="replace") if ini.is_file() else ""
+        except OSError:
+            continue
+        for m in re.finditer(r"(?im)^\s*CachePath\s*=\s*(.+?)\s*$", text):
+            out.append(Path(os.path.normpath(root / sub / m.group(1).strip().strip('"').replace("\\", "/"))))
     return out
 
 
@@ -350,7 +378,7 @@ def root_of(cat: dict, path: str) -> dict | None:
 def where(cat: dict, p: dict) -> list[str]:
     """The kinds of place that hold this version, in lookup order."""
     ks = {(root_of(cat, s) or {}).get("kind") for s in p.get("sources", [])}
-    return [k for k in ("game", "base", "folder", "download") if k in ks]
+    return [k for k in KINDS if k in ks]
 
 
 def demo_folders() -> list[Path]:
@@ -506,8 +534,7 @@ def locate(guid: str, cat: dict | None = None) -> Path | None:
     p = cat["packages"].get(guid.upper())
     if not p:
         return None
-    for s in sorted(p.get("sources", []), key=lambda s: ["game", "base", "folder", "download"].index(
-            (root_of(cat, s) or {}).get("kind", "download"))):
+    for s in sorted(p.get("sources", []), key=lambda s: KINDS.index((root_of(cat, s) or {}).get("kind", "download"))):
         if Path(s).exists():
             return Path(s)
     return None
@@ -910,7 +937,7 @@ def table_data() -> dict:
     for d in cat.get("demos", {}).values():
         for g in d.get("requires", []):
             demo_of[g] = demo_of.get(g, 0) + 1
-    kinds = ["game", "base", "folder", "download"]
+    kinds = KINDS
     rows = [[p["file"], p["type"], 1 if p.get("stock") else 0, p["size"], g, demo_of.get(g, 0),
              "/".join(str(kinds.index(k)) for k in where(cat, p))]
             for g, p in cat["packages"].items()]
@@ -919,13 +946,24 @@ def table_data() -> dict:
         base = json.loads((cfg.BASE_PACK / "pack.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         pass
+    st = cfg.load()
+    ignored = st.get("ignored_installs") or []
     return {"summary": summary(cat), "rows": rows, "missing": missing_detail(cat), "roots": cat.get("roots", []),
             "kinds": [KIND_LABEL[k] for k in kinds], "index_exists": CATALOG.exists(),
+            "installs": {"scanned_at": st.get("installs_scanned_at"), "found": len(st.get("found_installs") or []),
+                         "ignored": [{"path": str(p), "why": w} for p, w in cfg.ut_installs(include_ignored=True)
+                                     if any(cfg.same(p, x) for x in ignored)]},
             "base": {"count": base.get("count", 0), "made": base.get("made"), "folder": str(cfg.BASE_PACK)}}
 
 
 def stats(_args) -> int:
     print(json.dumps(summary(), indent=1))
+    return 0
+
+
+def find_installs(_args) -> int:
+    cfg.scan_pc_installs(say)
+    say(f"Killcam '99 now takes package versions from {len(cfg.ut_installs())} other UT folder(s) (only read).")
     return 0
 
 
@@ -944,8 +982,10 @@ def main() -> int:
     fe = sub.add_parser("fetch", help="look online for the package versions your demos need but you do not have")
     fe.add_argument("--redirect", action="append", default=[], help="extra redirect folder (URL) to try")
     fe.add_argument("--guid", action="append", default=[], help="only this version (repeatable)")
+    sub.add_parser("find-installs", help="search every drive for UT folders to take package versions from")
     args = ap.parse_args()
-    return {"build": build, "basepack": basepack, "stats": stats, "table": table, "fetch": fetch}[args.cmd](args)
+    return {"build": build, "basepack": basepack, "stats": stats, "table": table, "fetch": fetch,
+            "find-installs": find_installs}[args.cmd](args)
 
 
 if __name__ == "__main__":

@@ -78,8 +78,9 @@ on YouTube, Discord or social media until someone sits through the whole match w
 
 **Killcam '99 does that for you, and only for the moments that matter.** It:
 
-1. **plays each demo in the background at about 40× speed** to find *your* big moments: the announcer calls
-   (Multi Kill, Monster Kill, Godlike ...), your flag returns and captures, killing the enemy flag carrier;
+1. **reads each demo file directly** (a demo it cannot read that way is played in the background at about 40× speed)
+   to find *your* big moments: the announcer calls (Multi Kill, Monster Kill, Godlike ...), kill rushes, your flag
+   returns and captures, killing the enemy flag carrier;
 2. **plays only those moments again at normal speed** and records picture and sound, checks every clip for
    stutter and records a choppy moment once more;
 3. **cuts each moment into a clip** with a few seconds of build-up and aftermath, named after the match, the map,
@@ -98,7 +99,9 @@ base pack, or online, and tells you precisely (down to the GUID) what is still m
 | | |
 |---|---|
 | **Only your moments** | Only *your own* announcer calls count; other players' sprees never make a clip. |
-| **Fast** | Kill-finding runs at ~35–40× real time, several demos side by side. A 15-minute demo is searched in under 30 seconds. |
+| **Fast** | Since 1.4.0 the demo files are read directly (`app/demoparse`), several at once: a 15-minute demo takes 1 to 2 seconds. UT is only started (~35–40× real time) for a demo that cannot be read that way. |
+| **Captures with a multi kill** | A switch on the Demos page shows and records only your captures with at least the multi kill you pick (Multi Kill to Holy Shit) in the sequence. |
+| **Repeats are counted** | A multi kill called more than once in a clip is named with its count: `x3 Monster Kill`. |
 | **Background recording** | Uses ffmpeg's Windows Graphics Capture (`gfxcapture`, ffmpeg 8.1+): you can keep working while it records. |
 | **OBS / Streamlabs** | Cuts clips straight from stream recordings by reading the on-screen kill messages with Windows' built-in text recognition (OCR). No demo, no game, no sound analysis. |
 | **Pick your moments** | Demos *and* recordings list every moment worth a clip first; click the ones you want and only those are recorded or cut. Picking from a recording takes seconds, because its reading is saved. |
@@ -306,7 +309,7 @@ three tabs:
 
 | Tab | Settings |
 |---|---|
-| **Clips** | Which announcer calls make a clip: Mega/Ultra/Monster/Ludicrous Kill, Holy Shit, Multi Kill; Killing Spree, Rampage, Dominating, Unstoppable, Godlike, Wicked Sick. **Combos**: three rows, each with its own starting multi kill: *[Ultra Kill ▾] or higher, then you return your flag* (within N s), *… then you capture* (within N s), *… in which you kill the enemy flag carrier*. The dropdown offers Multi Kill to Holy Shit (default Ultra Kill); the chosen one and every higher one count. Combos are separate from the clip ticks on the left. |
+| **Clips** | Which announcer calls make a clip: Mega/Ultra/Monster/Ludicrous Kill, Holy Shit, Multi Kill; Killing Spree, Rampage, Dominating, Unstoppable, Godlike, Wicked Sick. **Combos**: three rows, each with its own starting multi kill: *[Ultra Kill ▾] or higher, then you return your flag* (within N s), *… then you capture* (within N s), *… in which you kill the enemy flag carrier*. The dropdown offers Multi Kill to Holy Shit (default Ultra Kill); the chosen one and every higher one count. Combos are separate from the clip ticks on the left. **Capture runs**: captures that score at least N points for what happened on the way. **Captures with a multi kill**: every capture with at least the chosen multi kill (default Ultra Kill) between N s before you take the flag (20) and the capture, however long the run is; *Search only for these captures* switches everything else off (also above the list on the Demos page). **Kill rush**: at least N kills (8) within N seconds (20), left out when another clip already shows it. |
 | **Length and output** | Seconds before the streak / after the last kill, settle time after a jump, MP4 or MKV, quality (High/Normal/Small), and *Record choppy moments again at the end of the queue* (on). |
 | **Speed and sound** | Demos searched at the same time (Auto = what the CPU can carry), search speed (× real time), recording device. |
 | **Folders** | Demos, recordings, clips. *Housekeeping*: delete temporary recordings; **Delete all demo scans** (start over: every demo goes back to *Not looked at*; clips and the record of what was recorded stay; OBS readings are not touched; asks first; the next search is compared with the results from before, see [Comparing results](#comparing-results)). |
@@ -353,9 +356,9 @@ UT folder in direct mode, which *Remove* undoes).
  your demos (.dem)                                             your clips (.mp4)
        │                                                              ▲
        ▼                                                              │
- ┌──────────────┐  40× scan   ┌───────────────┐  plan   ┌───────────┴───────────┐
- │ UT + add-on  │ ──────────▶ │ HUD messages  │ ──────▶ │ moments worth a clip  │
- │ (UT2VidHook) │             │ with demo time│         │ (calls, combos, flags)│
+ ┌──────────────┐  read file  ┌───────────────┐  plan   ┌───────────┴───────────┐
+ │  demoparse   │ ──────────▶ │ HUD messages  │ ──────▶ │ moments worth a clip  │
+ │ (else UT 40×)│             │ with demo time│         │ (calls, combos, flags)│
  └──────────────┘             └───────────────┘         └───────────┬───────────┘
        ▲                                                            │ record parts
        │      seek to each part, play at 1×, corner marker          ▼
@@ -386,7 +389,7 @@ messages, like a referee writing down every call.
 ```mermaid
 flowchart TD
     A(["A demo or a recording"]) --> B{"Where do the messages come from?"}
-    B -- "demo" --> C["The game plays the demo at 40x speed.<br/>Our add-on writes down every message<br/>with the exact second. Nothing to guess."]
+    B -- "demo" --> C["Killcam reads the demo file itself<br/>(or lets the game play it at 40x speed)<br/>and notes every message with the exact second."]
     B -- "recording" --> D["Killcam '99 looks at the message lines<br/>a few times per second and reads the text<br/>(Windows' own text recognition)."]
     D --> E["Clean up the reading:<br/>one message seen in many pictures is one message;<br/>a fading text read wrongly is still that message;<br/>warm-up before the match does not count."]
     C --> F["Keep only what is about YOU:<br/>your kills, your multi kills, your sprees,<br/>your flag returns and captures."]
@@ -527,6 +530,12 @@ sequenceDiagram
   return, capture, flag carrier kill) has its own starting multi kill (`--return-combo-on`,
   `--capture-combo-on`, `--carrier-combo-on`, filled from the three dropdowns in *Options → Clips*; each falls
   back to `--combo-on`);
+- a capture with a multi kill (`--capmulti-on`) runs from `--capmulti-lead` seconds before you take the flag to the
+  capture; `--capmulti-only` makes these the only moments;
+- a kill rush (`--rush-kills` within `--rush-window` seconds) catches streaks the game's 3 second multi kill rule
+  breaks up; it is left out when another part already covers it;
+- a multi kill called more than once in a part gets its count in the name: every call counts, so 7 kills in one
+  streak (Monster Kill at the 5th, 6th and 7th) are `x3 Monster Kill`, like three separate Monster Kills are;
 - overlapping parts are merged so nothing is recorded twice;
 - a part is *done* when `parts_done.txt` lists a recorded part covering at least 80 % of it **and** its clip still
   exists (rejected clips count as existing, deleted ones do not).
@@ -1102,7 +1111,7 @@ Every non-obvious choice, with what was considered and why it went this way.
 - **Options:** keep audio matching; read the screen; hook the game.
 - **Choice:** an UnrealScript console (`UT2VidConsole`) that logs every HUD message with the exact demo time.
   It is exact (no false positives from similar sounds, other players' calls are told apart), and because no
-  recording is needed it can play the demo at ~40×.
+  recording is needed it can play the demo at ~40×. (Since 1.4.0 the demo file is read directly first.)
 - **Kept:** the audio method remains as a validation tool (`--validate`, developer tools) that checks the scan
   misses nothing the audio found.
 </details>
@@ -1399,6 +1408,7 @@ Every non-obvious choice, with what was considered and why it went this way.
 │  ├─ killcam_app.html      the whole UI (HTML + CSS + JS)
 │  ├─ kc_config.py          paths, mode, migration, direct-mode manifest/undo
 │  ├─ ut99_dem2video.py     scan, plan, record, cut; package check; CLI
+│  ├─ demoparse/            reads .dem files directly (network format, game messages)
 │  ├─ ut_stream.py          clips from OBS/Streamlabs recordings
 │  ├─ ut_library.py         package index, base pack, missing detail, online search
 │  ├─ setup_game.py         copy / direct setup, undo, add-on placement
@@ -1459,6 +1469,11 @@ The version lives in `app/kc_config.py` (`VERSION`).
 | `capture_on`, `capture_window` | combo: multi kill → capture within N s | on, 20 |
 | `carrier_kills` | combo: multi kill incl. the enemy flag carrier | on |
 | `return_from`, `capture_from`, `carrier_from` | the multi kill each combo starts at (that one and every higher one count): `multikill` … `holyshit` | `ultrakill` |
+| `caprun_on`, `caprun_min` | capture runs that score at least N points | on, 7 |
+| `capmulti_on`, `capmulti_from` | captures with at least this multi kill in the sequence | on, `ultrakill` |
+| `capmulti_lead` | that sequence starts N s before you take the flag | 20 |
+| `capmulti_only` | only these captures make a clip | off |
+| `rush_on`, `rush_kills`, `rush_window` | kill rush: at least N kills within N s | on, 8, 20 |
 | `smooth_retry` | record choppy moments again at the end of the queue | on |
 | `part_before`, `part_after`, `settle` | clip length around a streak | 8, 10, 2 |
 | `format`, `clip_quality` | `mp4`/`mkv`; `high`/`normal`/`small` | `mp4`, `normal` |
@@ -1496,6 +1511,10 @@ The version lives in `app/kc_config.py` (`VERSION`).
 | `--combo-on REGEX` | multi kills that count for combos (default Multi Kill or higher) |
 | `--return-combo-on`, `--capture-combo-on`, `--carrier-combo-on REGEX` | the same per kind of combo (each defaults to `--combo-on`) |
 | `--return-window S`, `--capture-window S`, `--no-carrier-kills` | combo windows (0 = off); no flag carrier kill combos |
+| `--caprun-min N` | capture runs that score at least N points (0 = off) |
+| `--capmulti-on REGEX`, `--capmulti-lead S`, `--capmulti-only` | captures with a matching multi kill in the sequence; its start before the flag is taken; nothing else |
+| `--rush-kills N`, `--rush-window S` | kill rush: at least N kills within S seconds (0 = off) |
+| `--ut-scan` | find the moments by playing every demo in UT instead of reading the file |
 | `--no-smooth-retry` | keep choppy clips as they are (marked) instead of recording them again at the end |
 | `--check-smooth CLIP…` | print the stutter check of clips already made |
 | `--github PKG=owner/repo` | also search this GitHub repo's releases for packages whose name starts with PKG |

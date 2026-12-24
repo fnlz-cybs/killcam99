@@ -1083,6 +1083,8 @@ def cut_clips(ffmpeg: str, rec: Path, msgs: list[dict], dur: float, args, enc, o
                    if x.get("status") == "deleted"}
     except (OSError, ValueError):
         deleted = set()
+    # a clip cut before counts whatever its label was (labels can change with the options)
+    made = deleted | ({f.name.lower() for f in out_dir.rglob("*") if f.is_file()} if out_dir.is_dir() else set())
     for a, b, names, t_call in core.plan_parts(msgs, args):
         if b <= 0 or a >= dur:
             continue
@@ -1091,7 +1093,7 @@ def cut_clips(ffmpeg: str, rec: Path, msgs: list[dict], dur: float, args, enc, o
         a, b = max(0.0, a), min(dur, b) if dur else b
         dst = core.clip_dest(out_dir, names, rec.stem, t_call, ext)
         planned.add(dst.name)
-        if picked is None and ((dst.exists() and not args.overwrite) or dst.name.lower() in deleted):
+        if picked is None and core.same_moment_made(dst, deleted if args.overwrite else made):
             continue
         inferred = any(m.get("inferred") and m["class"].endswith("MultiKillMessage") and a <= m["t"] <= b
                        for m in msgs)
@@ -1110,7 +1112,7 @@ def cut_clips(ffmpeg: str, rec: Path, msgs: list[dict], dur: float, args, enc, o
     try:
         old = [x for x in json.loads(core.index_file(args).read_text(encoding="utf-8"))
                if x.get("source") == "obs" and x.get("origin") == rec.name
-               and Path(x["file"]).name not in planned and (core.clip_dirs(args.out)["base"] / x["file"]).exists()]
+               and not core.same_moment_made(Path(x["file"]), {n.lower() for n in planned}) and (core.clip_dirs(args.out)["base"] / x["file"]).exists()]
     except (OSError, ValueError):
         old = []
     if picked is not None:
