@@ -3,11 +3,14 @@ recording player got, with names of the players they are about (from the replica
 PlayerReplicationInfo actors), in the shape the UT scan writes (see parse_scan_log)."""
 import sys, time, json
 from dem import Parse
+from uscript import Script, Cls, Obj
 
 CTF_COLORS = ["red", "blue", "green", "gold"]
 
 
 class Collector:
+    PROPS = ("PlayerName", "Team", "bIsFemale", "TeamIndex", "PlayerReplicationInfo", "OldName")   # what on_prop uses
+
     def __init__(self):
         self.msgs = []
         self.pri = {}          # channel -> {"name":, "team":}
@@ -18,14 +21,20 @@ class Collector:
         self.total = 0.0
         self.map = None
         self._base = {}
+        self.script = None     # uscript.Script of this demo's packages
+        self._texts = {}
 
     def on_open(self, p, ch, st):
-        pass
+        # another actor on this channel: default values are never sent, so nothing of the last one may stay
+        for known in (self.pri, self.team, self.pawn_pri, self.flag_team):
+            known.pop(ch, None)
 
     def on_prop(self, p, ch, st, name, el, v):
         cls = st[3]
         if name == "PlayerName":
             self.pri.setdefault(ch, {})["name"] = v
+        elif name == "OldName":
+            self.pri.setdefault(ch, {})["oldname"] = v
         elif name == "Team" and "replicationinfo" in cls.lower():
             self.pri.setdefault(ch, {})["team"] = v
         elif name == "Team" and "flag" in cls.lower():
@@ -69,12 +78,65 @@ class Collector:
                 for k, col in COLOR.items():
                     if col in on:
                         team = k; break
+        pris = [v[1] if v and v[0] == "ch" else None for v in (pri1, pri2)]
+        text = self.text(p, args.get("Message"), sw, pris, opt, team)
+        child = self.text(p, args.get("Message"), sw, pris, opt, team, "childmessage") \
+            if base == "DeathMessagePlus" and rec_pri is not None and pris[0] == rec_pri != pris[1] else None
         self.msgs.append({"t": round(p.t, 6), "where": "hud", "class": cls, "switch": sw, "recorder": recorder,
                           "who": who, "victim": victim, "team": team, "base": base,
                           "pri1": pri1[1] if pri1 and pri1[0] == "ch" else None,
                           "pri2": pri2[1] if pri2 and pri2[0] == "ch" else None, "rec_pri": rec_pri,
                           "female2": bool(self.pri.get(pri2[1], {}).get("female")) if pri2 and pri2[0] == "ch" else False,
-                          "opt": self.obj_name(p, opt) if opt else None})
+                          "opt": self.obj_name(p, opt) if opt else None, "text": text, "child": child})
+
+    def text(self, p, v, sw, pris, opt, team, other=None):
+        """the message's text from its class's own GetString (other: from the class that default
+        of it names), None when that can't be worked out"""
+        if not v or v[0] != "obj":
+            return None
+        names = tuple(None if n is None else tuple(self.pri.get(n, {}).get(k) for k in ("name", "oldname", "female"))
+                      for n in pris)
+        key = (v, sw, names, opt, team, other)
+        if key in self._texts:
+            return self._texts[key]
+        if self.script is None:
+            self.script = Script(p.C)
+        S = self.script; P, i = p.C.obj(v[1]); out = None
+        if P is not None and P.class_of(i) == "Class":
+            try:
+                if other:
+                    c = S.default(Cls(P, i), other, 0, "ClassProperty"); P, i = c.P, c.i
+                out = S.text(P, i, sw, *(self.pri_obj(p, n) for n in pris), self.opt_obj(p, opt, team))
+            except Exception:
+                out = None
+        if len(self._texts) > 20000:
+            self._texts.clear()
+        self._texts[key] = out
+        return out
+
+    LEVEL = Obj(None, {("game", 0): None})      # a client's level has no Game actor
+
+    def pri_obj(self, p, n):
+        st = p.ch.get(n) if n is not None else None
+        if st is None:
+            return None
+        k = self.pri.get(n, {}); vals = {("level", 0): self.LEVEL}
+        for a, b in (("playername", "name"), ("oldname", "oldname"), ("bisfemale", "female"), ("team", "team")):
+            if b in k: vals[a, 0] = k[b]
+        return Obj(Cls(st[0], st[1]), vals, ("playername", "oldname", "bisfemale", "team"))
+
+    def opt_obj(self, p, opt, team):
+        if not opt:
+            return None
+        if opt[0] == "obj":
+            P, i = p.C.obj(opt[1])
+            if P is None or P.class_of(i) != "Class":
+                raise LookupError("object")
+            return Cls(P, i)
+        st = p.ch.get(opt[1])
+        if st is None:
+            raise LookupError("actor")
+        return Obj(Cls(st[0], st[1]), {} if team is None else {("team", 0): team, ("teamindex", 0): team})
 
     BASES = ("DeathMessagePlus", "KillerMessagePlus", "VictimMessage", "KillingSpreeMessage", "FirstBloodMessage",
              "CTFMessage", "CTFMessage2", "MultiKillMessage", "DecapitationMessage", "LocalMessagePlus", "LocalMessage")
@@ -104,6 +166,7 @@ class Collector:
 def read(path, lean=True):
     c = Collector()
     p = Parse(path, on_rpc=c.on_rpc, on_prop=c.on_prop, on_open=c.on_open, lean=lean)
+    p.on_restart = c.__init__
     t0 = time.time()
     p.run()
     c.total = p.t
@@ -127,7 +190,10 @@ SPREE = ["is on a killing spree!", "is on a rampage!", "is dominating!", "is uns
 
 
 def render(m):
-    """The HUD text of a message, as Botpack's GetString builds it (mods inherit these)."""
+    """The HUD text of a message: from the class's own code (Collector.text), else as Botpack's
+    GetString builds it (mods inherit these)."""
+    if m.get("text") is not None:
+        return m["text"]
     b, sw, who, vic = m.get("base"), int(m["switch"]), m.get("who", ""), m.get("victim", "")
     col = COLOR.get(m.get("team"))
     if b == "CTFMessage":
@@ -151,7 +217,7 @@ def render(m):
         return f"{who} killed {vic}" if sw == 0 else (f"{vic} died" if vic else "")
     if b == "MultiKillMessage":
         return {1: "Double Kill!", 2: "Multi Kill!", 3: "ULTRA KILL!!"}.get(sw, "M O N S T E R  K I L L !!!")
-    return m.get("text", "")
+    return ""
 
 
 def to_scan(c, player=""):
@@ -167,7 +233,8 @@ def to_scan(c, player=""):
         if base == "DeathMessagePlus" and rec_pri is not None:
             if m.get("pri1") == rec_pri and m.get("pri2") != rec_pri:
                 out.append({"t": m["t"], "where": "hud", "class": "Botpack.KillerMessagePlus", "switch": m["switch"],
-                            "recorder": True, "who": m["who"], "text": f"You killed {m['victim']}" if m["switch"] == 0 else ""})
+                            "recorder": True, "who": m["who"], "text": m["child"] if m.get("child") is not None
+                            else f"You killed {m['victim']}" if m["switch"] == 0 else ""})
             elif m.get("pri2") == rec_pri and m.get("pri1") != rec_pri:
                 out.append({"t": m["t"], "where": "hud", "class": "Botpack.VictimMessage", "switch": 0,
                             "recorder": False, "who": m["who"], "text": f"You were killed by {m['who']}!"})

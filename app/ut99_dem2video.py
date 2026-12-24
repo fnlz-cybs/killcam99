@@ -3849,7 +3849,15 @@ def auto_scan_jobs(explain: bool = False):
     return jobs, why
 
 
-DIRECT_GB = 0.7   # memory one direct-read worker takes at most (measured on a 134 MB demo)
+DIRECT_GB = 0.55  # memory one direct-read worker takes at most (measured on a 134 MB demo)
+
+
+_READ_BYTES = None   # in a worker process: bytes of demo read so far by all workers together
+
+
+def _direct_init(counter) -> None:
+    global _READ_BYTES
+    _READ_BYTES = counter
 
 
 def _direct_worker(path: str):
@@ -3857,10 +3865,76 @@ def _direct_worker(path: str):
     sys.path.insert(0, str(Path(__file__).resolve().parent / "demoparse"))
     from scan import direct_scan
     t0 = time.time()
+    told = 0
+
+    def progress(at: int) -> None:   # 'at' bytes of this demo are done
+        nonlocal told
+        if _READ_BYTES is not None and at > told:
+            with _READ_BYTES.get_lock():
+                _READ_BYTES.value += at - told
+            told = at
     try:
-        return path, direct_scan(path), None, time.time() - t0
+        return path, direct_scan(path, on_progress=progress), None, time.time() - t0
     except Exception as e:  # this demo goes to the UT scan
         return path, None, f"{type(e).__name__}: {e}"[:300], time.time() - t0
+    finally:
+        try:
+            progress(os.path.getsize(path))
+        except OSError:
+            pass
+
+
+def read_ahead(order: list[Path], done, jobs: int, stop) -> None:
+    """Have Windows load the next demos into its file cache while the workers decode the ones before,
+    so a hard disk keeps reading, one file at a time. done(): demos finished so far."""
+    for i, d in enumerate(order):
+        if i < jobs:
+            continue                     # the workers read these at once themselves
+        while i >= done() + jobs + 1:    # one demo ahead of the workers, more would push others out
+            if stop.wait(0.02):
+                return
+        try:
+            with open(d, "rb", buffering=0) as f:
+                while f.read(1 << 22):
+                    if stop.is_set():
+                        return
+        except OSError:
+            pass
+
+
+class ReadProgress:
+    """Progress while demos are read directly, by the amount of data (the demos differ a lot in size
+    and several are read at once, so counting finished demos says little). The app gets a line for its
+    progress bar twice a second (KC_PROGRESS, not shown); the console a readable one every few seconds."""
+    EVERY = 3.0
+
+    def __init__(self, demos: int, size: int) -> None:
+        self.demos, self.size = demos, max(1, size)
+        self.t0 = self.shown_at = time.time()
+        self.app = os.environ.get("KC_PROGRESS") == "1"
+        self.last = None
+
+    def text(self, n: int, at: int) -> str:
+        took = time.time() - self.t0
+        part = min(1.0, at / self.size)
+        unit, name = (1e9, "GB") if self.size >= 1e9 else (1e6, "MB")
+        fmt = ".1f" if unit == 1e9 else ".0f"
+        s = f"{at / unit:{fmt}} of {self.size / unit:{fmt}} {name} ({int(part * 100)}%)"
+        if part >= 1:
+            return s
+        if took > 2 and part > 0.03:
+            s += f", about {fmt_dur(max(1, took / part - took))} left"
+        return s
+
+    def show(self, n: int, at: int) -> None:
+        at = min(at, self.size)
+        if self.app and (n, at) != self.last:
+            self.last = (n, at)
+            with SAY_LOCK:
+                print(f"@progress {n} {self.demos} {at / self.size:.4f} {self.text(n, at)}", flush=True)
+        if time.time() - self.shown_at >= self.EVERY:
+            self.shown_at = time.time()
+            say(f"  reading: {self.text(n, at)}, {n} of {self.demos} demo(s) done")
 
 
 def direct_scans(pending: list[Path], args, ut_dir: Path, out: Path) -> set[Path]:
@@ -3870,7 +3944,8 @@ def direct_scans(pending: list[Path], args, ut_dir: Path, out: Path) -> set[Path
     nothing unreadable, the recording player identified); anything else goes to the UT scan.
     Returns the demos done."""
     import json
-    from concurrent.futures import ProcessPoolExecutor, as_completed
+    import multiprocessing
+    from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
     try:
         import numpy  # noqa: F401  (the fast header pass needs it)
     except ImportError:
@@ -3882,6 +3957,7 @@ def direct_scans(pending: list[Path], args, ut_dir: Path, out: Path) -> set[Path
     jobs = max(1, min(len(pending), physical_cores() - 1, int(max(1.0, free - MEM_RESERVE_GB) / DIRECT_GB), 12))
     os.environ["KC_GAME_DIR"] = str(ut_dir)   # workers look for packages here first
     t_idx = time.time()
+    say("  checking which package files are here ...")
     try:
         sys.path.insert(0, str(Path(__file__).resolve().parent / "demoparse"))
         import pkgfind
@@ -3893,14 +3969,38 @@ def direct_scans(pending: list[Path], args, ut_dir: Path, out: Path) -> set[Path
         say(f"  indexed {n_idx} package files for reading demos ({fmt_dur(time.time() - t_idx)}, once)")
     say(f"Reading {len(pending)} demo(s) directly (no UT needed), {jobs} at a time ...")
     done: set[Path] = set()
+    stop = threading.Event()             # ends read_ahead
     t0 = time.time()
     demo_secs = 0.0
     by_path = {str(d): d for d in pending}
-    order = sorted(pending, key=lambda d: -d.stat().st_size)   # biggest first
+
+    def size(d: Path) -> int:
+        try:
+            return d.stat().st_size
+        except OSError:                  # gone meanwhile: its worker reports that
+            return 0
+    order = sorted(pending, key=lambda d: -size(d))   # biggest first
     try:
-        with ProcessPoolExecutor(max_workers=jobs) as ex:
+        counter = multiprocessing.Value("q", 0)
+        prog = ReadProgress(len(pending), sum(size(d) for d in pending))
+
+        def finished(futs):
+            """the futures as they finish; shows the progress while waiting"""
+            left, n = set(futs), 0
+            while left:
+                ready, left = wait(left, timeout=0.5, return_when=FIRST_COMPLETED)
+                prog.show(n, counter.get_obj().value)   # read without the lock: a killed worker may hold it
+                for f in ready:
+                    n += 1
+                    yield n, f
+
+        with ProcessPoolExecutor(max_workers=jobs, initializer=_direct_init, initargs=(counter,)) as ex:
             futs = [ex.submit(_direct_worker, str(d)) for d in order]
-            for n, fut in enumerate(as_completed(futs), 1):
+            if jobs == 1:    # with more at once the disk is busy anyway (not measured as faster)
+                threading.Thread(target=read_ahead, daemon=True,
+                                 args=(order, lambda: sum(f.done() for f in futs), jobs, stop)).start()
+            prog.show(0, 0)
+            for n, fut in finished(futs):
                 path, res, err, took = fut.result()
                 d = by_path[path]
                 lines = [f"=== [{n}/{len(pending)}] ===", f"Direct read: {d.name}"]
@@ -3929,11 +4029,14 @@ def direct_scans(pending: list[Path], args, ut_dir: Path, out: Path) -> set[Path
                     for m in calls:
                         lines.append(f"    {fmt_dur(m['t'])}  {m['call']:<14} {m['text']}")
                     lines.append(f"  game speed: {spd:.2f}x ({src})")
+                    lines += [f"  NOTE: {w.removeprefix('WARN ')}" for w in res.get("warnings", [])]
                 with SAY_LOCK:
                     for l in lines:
                         say(l)
     except Exception as e:  # the pool itself failed (no processes allowed, ...): UT does the rest
         say(f"  direct reading stopped ({type(e).__name__}: {e}); the rest is scanned in UT")
+    finally:
+        stop.set()
     took = time.time() - t0
     say(f"Read {len(done)} of {len(pending)} demo(s) directly in {fmt_dur(took)}"
         + (f" ({demo_secs / took:.0f}x real time)" if demo_secs and took > 0 else "")

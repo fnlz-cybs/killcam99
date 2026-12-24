@@ -215,6 +215,7 @@ class Job:
         self.started = time.time()
         self.ended: float | None = None
         self.progress: tuple[int, int] | None = None
+        self.part: float | None = None  # how far the bar is (0..1) when known better than progress says
         self.step = "Starting ..."
         self.last_line_at = time.time()
         self.dropped = 0  # lines dropped from the start of a very long log (the page counts from there)
@@ -232,6 +233,11 @@ class Job:
     def _add(self, line: str) -> None:
         line = line.rstrip("\r\n")
         self.last_line_at = time.time()
+        if line.startswith("@progress "):  # for the bar only, not a message (ReadProgress in the converter)
+            _, n, of, part, text = line.split(" ", 4)
+            self.progress, self.part = (int(n), int(of)), float(part)
+            self.step = f"Reading the demos: {text}"
+            return
         self.lines.append(line)
         if len(self.lines) > 30000:
             del self.lines[:5000]
@@ -240,12 +246,17 @@ class Job:
         m = re.search(r"=== \[(\d+)/(\d+)\]", body)
         if m:
             self.progress = (int(m.group(1)), int(m.group(2)))
+        if re.search(r"^Read \d+ of \d+ demo\(s\) directly|^Scans finished: |^Scan speed: ", body):
+            self.progress = self.part = None  # that step is over: the next one counts from the start
         for pat, fmt in ((r"^Scan: (.+?)(  \(already scanned\))?$", "Scanning {0}"),
                          (r"^Demo: (.+)$", "Recording the moments of {0}"),
                          (r"^Recording: (.+?)  \(", "Listening to {0}"),
                          (r"^Scanning (\d+) demo\(s\) first", "Scanning {0} demo(s) first"),
                          (r"^  muxing|^  corner marker", "Cutting the clips"),
                          (r"^=== Recording (\d+) choppy (?:or stalled )?moment", "Recording {0} moment(s) again"),
+                         (r"^  checking which package files", "Checking the package files"),
+                         (r"^Reading (\d+) demo\(s\) directly", "Reading {0} demo(s)"),
+                         (r"^Scan speed: .*?; (\d+) demo\(s\)", "Playing {0} demo(s) in UT to find the kills"),
                          (r"^Scans finished: ", "Planning the recordings"),
                          (r"^  waiting before starting the next game", "Waiting for free memory before the next game"),
                          (r"^Compiling ", "Building the add-on")):
@@ -255,7 +266,7 @@ class Job:
                 break
 
     def run(self) -> None:
-        env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
+        env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1", KC_PROGRESS="1")
         rc = 0
         for cmd in self.cmds:
             if self.stop_wanted:
@@ -299,7 +310,7 @@ class Job:
         # 'since' and 'next' count every line the job ever wrote, also the ones dropped from the start
         start = max(0, since - self.dropped)
         return {"id": self.id, "kind": self.kind, "title": self.title, "state": self.state, "rc": self.rc,
-                "started": self.started, "ended": self.ended, "progress": self.progress, "step": self.step,
+                "started": self.started, "ended": self.ended, "progress": self.progress, "part": self.part, "step": self.step,
                 "lines": self.lines[start:start + 3000], "next": self.dropped + min(len(self.lines), start + 3000),
                 "new_clips": new_clips, "scans_changed": newest_scan(), "now": time.time(),
                 "quiet": round(time.time() - self.last_line_at)}

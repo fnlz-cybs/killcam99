@@ -646,7 +646,7 @@ async function poll1(force){const gen=GEN;
 function drawJob(j){const box0=$("#job");box0.innerHTML="";wzJob(j);const box={append:(...k)=>box0.append(...k.filter(x=>x!=null&&x!==false))};
  if(!j)return;
  const took=(j.ended||Date.now()/1000)-j.started;
- if(j.state=="running"){const pr=el("div",{class:"prog"+(j.progress?"":" ind")},el("i",{style:j.progress?`width:${100*j.progress[0]/j.progress[1]}%`:""}));
+ if(j.state=="running"){const pr=el("div",{class:"prog"+(j.progress?"":" ind")},el("i",{style:j.progress?`width:${100*(j.part??j.progress[0]/j.progress[1])}%`:""}));
   const lost=Date.now()-LAST_OK>6000,quiet=!lost&&j.quiet>=90;
   box.append(el("div",{class:"spin"}),el("span",{class:"title"},j.title),el("span",{class:"step"},(j.progress?`${j.progress[0]} of ${j.progress[1]} - `:"")+j.step
    +(lost?` (no answer from Killcam '99 for ${dur((Date.now()-LAST_OK)/1000)}, trying again)`:quiet?` (no new message for ${dur(j.quiet)})`:"")),
@@ -1064,7 +1064,7 @@ async function startSetup(){await post("/api/setup-save",{demo_folder:W.demo,obs
  W.pending=W.needff?"install":null;W.started=true;const ok=await runJob("setup",{ut:W.ut,mode:W.mode});if(!ok){W.started=false}drawWizard()}
 function wzJob(j){const box=document.getElementById("wz-job");if(!box||!W.started)return;box.innerHTML="";if(!j)return;
  if(j.state=="running")box.append(el("div",{class:"bar"},el("div",{class:"spin"}),el("b",{},j.title),el("span",{class:"dim"},j.step)),
-  el("div",{class:"prog"+(j.progress?"":" ind"),style:"width:100%"},el("i",{style:j.progress?`width:${100*j.progress[0]/j.progress[1]}%`:""})));
+  el("div",{class:"prog"+(j.progress?"":" ind"),style:"width:100%"},el("i",{style:j.progress?`width:${100*(j.part??j.progress[0]/j.progress[1])}%`:""})));
  else if(j.state=="done"&&(j.kind=="install"||(j.kind=="setup"&&!W.pending))){const h=$("#wdlg h4");if(h)h.textContent="All set";box.append(el("div",{class:"verdict"},"Done. Killcam '99 is ready: open Demos and press Make clips."));
   const b=$("#wdlg .btns");b.innerHTML="";b.append(el("button",{class:"primary",onclick:()=>{closeWizard();W.started=false;show("demos");loadState()}},"Open Demos"));b.lastChild.focus()}
  else if(j.state!="running"&&j.state!="done"){box.append(el("div",{class:"verdict bad"},"The setup stopped with a problem. Press ` to read the console, then try again."));W.started=false;

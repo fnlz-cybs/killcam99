@@ -99,7 +99,7 @@ base pack, or online, and tells you precisely (down to the GUID) what is still m
 | | |
 |---|---|
 | **Only your moments** | Only *your own* announcer calls count; other players' sprees never make a clip. |
-| **Fast** | Since 1.4.0 the demo files are read directly (`app/demoparse`), several at once: a 15-minute demo takes 1 to 2 seconds. UT is only started (~35–40× real time) for a demo that cannot be read that way. |
+| **Fast** | Since 1.4.0 the demo files are read directly (`app/demoparse`), several at once and with the time left in view: 59 demos (5.2 GB) in about a minute from a hard disk. UT is only started (~35–40× real time) for a demo that cannot be read that way. |
 | **Captures with a multi kill** | A switch on the Demos page shows and records only your captures with at least the multi kill you pick (Multi Kill to Holy Shit) in the sequence. |
 | **Repeats are counted** | A multi kill called more than once in a clip is named with its count: `x3 Monster Kill`. |
 | **Background recording** | Uses ffmpeg's Windows Graphics Capture (`gfxcapture`, ffmpeg 8.1+): you can keep working while it records. |

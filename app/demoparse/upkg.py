@@ -48,6 +48,19 @@ class Pkg:
             self.exports.append([cl, sup, pk, self.names[on], fl, sz, off])
         self.name = Path(path).stem
 
+    def find(self, outer, name, cls=None):
+        """export index of the object called name inside outer (1-based, 0 = the package), or None.
+        cls: its class; one name can stand for a class and a sound or group (Botpack.UDamage)"""
+        m = getattr(self, "_find", None)
+        if m is None:
+            m = {}
+            for j, e in enumerate(self.exports):
+                k = (e[2], e[3].lower())
+                m.setdefault(k, j); m.setdefault(k + ((self.ref_name(e[0]) or "Class").lower(),), j)
+            self._find = m
+        k = (outer, name.lower()); j = m.get(k + (cls.lower(),)) if cls else None
+        return m.get(k) if j is None else j
+
     def ref_name(self, i):
         """object reference -> (class name, object name, outer chain) as text"""
         if i > 0:

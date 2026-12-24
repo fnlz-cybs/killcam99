@@ -40,6 +40,7 @@ class NetField:
     __slots__ = ("name", "kind", "dim", "bits", "struct", "params", "index", "owner", "exp", "rd", "pr")
 
 
+_BY_GUID = {}   # package GUID -> Pkg, so a package already read is not looked up on disk again
 _PKGS = {}   # path -> Pkg, shared by the demos one process reads
 
 
@@ -57,16 +58,20 @@ class Classes:
         self.names_base = []    # (Pkg, base, count) for names
         self.max_name = 0
         self.order = "export"
+        self._obj = {}         # object index -> (package, export)
+        self.bad = set()       # replicated fields that could not be read from their package
+        self._res = {}          # (package, import) -> resolved object
 
     def add(self, name, guid, gen):
-        p = guid_index().get(guid)
-        P = None; n = 0
+        P = _BY_GUID.get(guid); n = P.export_count(gen) if P is not None else 0
+        p = None if P is not None else guid_index().get(guid)
         if p:
             try:
                 P = _PKGS.get(p)
                 if P is None:
                     P = _PKGS[p] = Pkg(p)   # kept for the next demo in this process (read-only)
                 n = P.export_count(gen)
+                _BY_GUID[guid] = P
             except Exception:
                 P = None
         self.pkgs.append((name, P, self.max_index, n))
@@ -80,10 +85,14 @@ class Classes:
         return P is not None
 
     def obj(self, i):
-        for name, P, b0, n in self.pkgs:
-            if b0 <= i < b0 + n:
-                return P, i - b0
-        return None, None
+        r = self._obj.get(i)
+        if r is None:
+            for name, P, b0, n in self.pkgs:
+                if b0 <= i < b0 + n:
+                    r = self._obj[i] = (P, i - b0)
+                    return r
+            return None, None
+        return r
 
     # --- resolving references across packages
     def resolve(self, P, ref):
@@ -92,18 +101,26 @@ class Classes:
             return P, ref - 1
         if ref == 0:
             return None, None
+        k = (id(P), ref); r = self._res.get(k)
+        if r is None:
+            r = self._resolve(P, ref)
+            if r[0] is not None:        # a package may still be named by a later USES line
+                self._res[k] = r
+        return r
+
+    def _resolve(self, P, ref):
         cp, cn, pk, on = P.imports[-ref - 1]
         # outermost package of the import
-        chain = [on]; q = pk
+        chain = [(on, cn)]; q = pk
         while q < 0:
-            imp = P.imports[-q - 1]; chain.append(imp[3]); q = imp[2]
-        pkg_name = chain[-1]; path = list(reversed(chain[:-1]))
+            imp = P.imports[-q - 1]; chain.append((imp[3], imp[1])); q = imp[2]
+        pkg_name = chain[-1][0]; path = list(reversed(chain[:-1]))
         Q = self.by_name.get(pkg_name.lower())
         if Q is None:
             return None, None
         outer = 0
-        for nm in path:
-            j = next((j for j, e in enumerate(Q.exports) if e[3].lower() == nm.lower() and e[2] == outer), None)
+        for nm, kind in path:
+            j = Q.find(outer, nm, kind)
             if j is None:
                 return None, None
             outer = j + 1
@@ -213,8 +230,8 @@ class Classes:
                 elif k == "Function":
                     if func_info(P, j)["flags"] & FUNC_Net and not (SUPER_RULE != "none" and self.has_super_func(P, ci, P.exports[j][3])):
                         own.append(self.field_of(P, j, P.exports[j][3]))
-            except Exception:
-                pass
+            except Exception:       # every field after it would be read wrong
+                self.bad.add((P.name, P.exports[j][3]))
         if self.order == "name":
             own.sort(key=lambda f: f.name.lower())
         elif self.order == "export":
@@ -249,13 +266,16 @@ class Classes:
 class Parse:
     def __init__(self, path, want_props=None, on_rpc=None, on_prop=None, on_open=None, on_close=None, lean=False):
         self.path = path
+        self.want_props = None if want_props is None else frozenset(want_props) | {"PlayerReplicationInfo"}
         # lean: decode only what moments need. Function calls reach only the client that owns the
         # actor, so the recording player's pawn is the pawn channel that gets calls; other pawns,
         # movers, projectiles and effects are skipped whole (each bunch decodes on its own).
         self.lean = lean
         self.skip = set()       # channels not decoded
         self.trial = {}         # pawn channel -> bunches seen without a call
+        self.quiet = set()      # pawns without a call so far: only their reliable bunches are still read
         self.mine = set()       # pawn channels that got calls (the recorder)
+        self.hooked = False     # a recorder was found (its channel may be closed again at the end)
         # Messages are reliable calls, so after the recorder's PlayerReplicationInfo is known
         # (fixed for a connection) its unreliable bunches (view/move updates every tick) are skipped.
         self.need_unrel = set()
@@ -265,6 +285,9 @@ class Parse:
         self.on_rpc, self.on_prop, self.on_open, self.on_close = on_rpc, on_prop, on_open, on_close
         self.t = 0.0
         self.errors = 0; self.bunches = 0; self.welcome = None
+        self.gaps = 0           # reliable bunches missing: a recording has every one, so data was lost
+        self.left = 0           # bytes at the end that were not read (demo cut off in a packet)
+        self.damaged = False    # the packets stop making sense there
         self.inseq = {}         # reliable sequence per channel
         self.err_trail = {}
         self.queue = {}
@@ -315,10 +338,7 @@ class Parse:
             if nm == "Plane" and PLANE_MODE:
                 return PLANE_READERS[PLANE_MODE](r)
             if nm == "Rotator":
-                out = []
-                for _ in range(3):
-                    out.append(r.byte() << 8 if r.bit() else 0)
-                return tuple(out)
+                return self.read_rotator(r)
             Q, s = f.struct[1], f.struct[2]
             if Q is None: raise ValueError("struct?")
             return {m.name: self.read_value(r, m) for m in self.C.struct_members(Q, s)}
@@ -341,16 +361,43 @@ class Parse:
         if k == "StrProperty": return BR.string
         if k == "NameProperty": return self.read_name
         if k == "StructProperty" and f.struct[0] == "Vector": return self.read_vector
+        if k == "StructProperty" and f.struct[0] == "Rotator": return self.read_rotator
         return lambda r: self.read_value(r, f)
 
     def read_name(self, r):
         return self.C.name_of(r.int(self.C.max_name + 1))
 
     def read_vector(self, r):
-        bits = r.int(16); bias = 1 << (bits + 1); mx = 1 << (bits + 2)
-        return (r.int(mx) - bias, r.int(mx) - bias, r.int(mx) - bias)
+        # SerializeInt(16), then three times SerializeInt(2^n): exactly 4 and n bits, so one read each
+        n = r.bits(4) + 2; bias = 1 << (n - 1); m = (1 << n) - 1
+        v = r.bits(3 * n)
+        return ((v & m) - bias, ((v >> n) & m) - bias, (v >> (2 * n)) - bias)
+
+    def read_rotator(self, r):
+        """per axis one bit, and the high byte when it is set"""
+        p = r.pos; v = r.v >> p; n = 0; out = []
+        for _ in range(3):
+            if v & 1:
+                out.append((v >> 1 & 255) << 8); v >>= 9; n += 9
+            else:
+                out.append(0); v >>= 1; n += 1
+        if p + n > r.end:
+            raise IndexError("past the end")
+        r.pos = p + n
+        return tuple(out)
 
     # ---- channels
+    def control(self, s):
+        """a control channel bunch: the packages the server uses, the map"""
+        while s.left() >= 8:
+            line = s.string()
+            if line.startswith("USES"):
+                kv = dict(x.split("=", 1) for x in line.split()[1:] if "=" in x)
+                if not self.C.add(kv["PKG"], kv["GUID"], int(kv.get("GEN", 0))):
+                    self.missing.append(kv["PKG"])
+            elif line.startswith("WELCOME"):
+                self.welcome = line
+
     def actor_bunch(self, ch, op, cl, r):
         st = self.ch.get(ch)
         if st is None:
@@ -393,33 +440,47 @@ class Parse:
                     return
                 if k == "pawn":
                     self.trial[ch] = 0
-        if self.lean and ch in self.trial:
-            n0 = len(self.mine)
+        if self.lean and (ch in self.trial or ch in self.quiet):
             self._calls = 0
             self.items(ch, st, r)
             if self._calls:
-                self.mine.add(ch); del self.trial[ch]
+                self.mine.add(ch); self.hooked = True; self.trial.pop(ch, None); self.quiet.discard(ch)
                 if ch not in self.known_pri: self.need_unrel.add(ch)
-            else:
+            elif ch in self.trial:
                 self.trial[ch] += 1
                 if self.trial[ch] > 40:
-                    del self.trial[ch]; self.skip.add(ch); self.ch.pop(ch, None)
+                    del self.trial[ch]; self.quiet.add(ch)
             if cl:
-                self.trial.pop(ch, None); self.ch.pop(ch, None)
+                self.trial.pop(ch, None); self.ch.pop(ch, None); self.forget(ch)
             return
-        if cl and ch in self.mine:
-            self.mine.discard(ch); self.need_unrel.discard(ch); self.known_pri.discard(ch)
+        if cl:
+            self.forget(ch)
         self.items(ch, st, r)
         if cl:
             if self.on_close: self.on_close(self, ch, st)
             self.ch.pop(ch, None)
 
+    def forget(self, ch):
+        """a closed channel: the next actor on it is another one"""
+        for s in (self.mine, self.need_unrel, self.known_pri, self.quiet):
+            s.discard(ch)
+
     def items(self, ch, st, r, dry=False):
         mx, fields = st[2]
         f = None
+        want = self.want_props
+        whole = r.v; end = r.end
+        nb = (mx - 1).bit_length() - 1 if mx > 1 else 0     # field number: SerializeInt(mx), read in place
+        top = 1 << nb if mx > 1 else 0; low = top - 1 if top else 0
         try:
-            while r.left() > 0:
-                idx = r.int(mx)
+            while r.pos < end:
+                p = r.pos; x = whole >> p; idx = x & low; p += nb
+                if idx + top < mx and top:
+                    if (x >> nb) & 1: idx |= top
+                    p += 1
+                if p > end:
+                    raise IndexError("past the end")
+                r.pos = p
                 f = fields[idx]
                 if f.params is not None:
                     pr = getattr(f, "pr", None)
@@ -438,7 +499,7 @@ class Parse:
                     if rd is None:
                         rd = f.rd = self.reader(f)
                     v = rd(r)
-                    if not dry:
+                    if not dry and (want is None or f.name in want):
                         if f.name == "PlayerReplicationInfo" and v and v[0] == "ch" and v[1]:
                             self.known_pri.add(ch); self.need_unrel.discard(ch)
                         if self.on_prop: self.on_prop(self, ch, st, f.name, el, v)
@@ -456,15 +517,21 @@ class Parse:
             snap = None
             if fast.run_lean(self):
                 return self
-            self.__init__(self.path, None, self.on_rpc, self.on_prop, self.on_open, self.on_close, lean=True)
+            left, damaged = self.left, self.damaged
+            self.__init__(self.path, self.want_props, self.on_rpc, self.on_prop, self.on_open, self.on_close, lean=True)
             self.fell_back = True
+            self.left, self.damaged = left, damaged; self.errors += damaged
+            if getattr(self, "on_restart", None):
+                self.on_restart()       # what the callbacks collected so far comes again
         return self.run_slow()
 
     def run_slow(self):
-        d = open(self.path, "rb").read()
+        with open(self.path, "rb") as fh:
+            d = fh.read()
+        d = d[:len(d) - self.left]
         fb = int.from_bytes
         skip, inseq, chs = self.skip, self.inseq, self.ch
-        mine, need = (self.mine, self.need_unrel) if self.lean else (set(), set())
+        mine, need, quiet = (self.mine, self.need_unrel, self.quiet) if self.lean else (set(), set(), set())
         for npk, (fr, t, pk) in enumerate(packets(d)):
             if MAX_PACKETS and npk > MAX_PACKETS: break
             if not pk or not pk[-1]: continue
@@ -498,27 +565,25 @@ class Parse:
                 if ch in skip:
                     if cl: skip.discard(ch); inseq.pop(ch, None)
                     continue
-                if not rel and not op and ch in mine and ch not in need:
+                if not rel and not op and (ch in mine and ch not in need or ch in quiet):
                     continue
                 if ch == 0:
                     s = BR(pk, start + nb); s.pos = start
-                    while s.left() >= 8:
-                        line = s.string()
-                        if line.startswith("USES"):
-                            kv = dict(x.split("=", 1) for x in line.split()[1:] if "=" in x)
-                            if not self.C.add(kv["PKG"], kv["GUID"], int(kv.get("GEN", 0))):
-                                self.missing.append(kv["PKG"])
-                        elif line.startswith("WELCOME"):
-                            self.welcome = line
+                    self.control(s)
                     continue
                 if typ == 2 or ch in chs or typ is None:
                     if rel:  # drop duplicates of reliable bunches already seen
                         last = inseq.get(ch)
                         if last is not None and ((seq - last) % MAX_CHSEQ) > MAX_CHSEQ // 2 or seq == last:
                             continue
+                        if last is not None and (seq - last) % MAX_CHSEQ != 1:
+                            self.gaps += 1
                         inseq[ch] = seq
                     s = BR(pk, start + nb, v); s.pos = start
-                    self.actor_bunch(ch, op, cl, s)
+                    try:
+                        self.actor_bunch(ch, op, cl, s)
+                    except (IndexError, ValueError):
+                        self.errors += 1
                     if cl: inseq.pop(ch, None)
         return self
 

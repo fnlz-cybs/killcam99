@@ -12,18 +12,21 @@ sys.path.insert(0, str(HERE.parent))
 
 from msgs import Collector, to_scan          # noqa: E402
 from dem import Parse                        # noqa: E402
+from uscript import Script                   # noqa: E402
 
 VERSION = 1
 
 
 class _Col(Collector):
+    PROPS = Collector.PROPS + ("TimeDilation",)
+
     def __init__(self):
         super().__init__()
-        self.td = None
+        self.td = []           # [(time, TimeDilation)] of the level
 
     def on_prop(self, p, ch, st, name, el, v):
         if name == "TimeDilation" and st[3] == "LevelInfo":
-            self.td = v
+            self.td.append((p.t, v))
         super().on_prop(p, ch, st, name, el, v)
 
 
@@ -87,36 +90,53 @@ def _multikill_class(msgs, p):
     return "Botpack.MultiKillMessage"
 
 
+def _class_ref(p, full):
+    """(package, export index) of a class by the name the game prints, or None"""
+    pk, _, cl = full.partition(".")
+    P = next((Q for n, Q, _b, _c in p.C.pkgs if Q is not None and n.lower() == pk.lower()), None)
+    i = P.find(0, cl, "Class") if P is not None else None
+    return (P, i) if i is not None and P.class_of(i) == "Class" else None
+
+
 def _client_multikills(msgs, p, speed, U):
     """Multi kill messages as the client shows them (DeathMessagePlus.ClientReceive: a kill less
     than 3 game seconds after the previous one raises the level). The converter recomputes them
     from the kill times anyway (derive_multikills); these say which announcer scheme the demo has."""
     cls = _multikill_class(msgs, p)
     table = U.MULTIKILL_TABLES.get(cls.split(".")[-1].lower(), U.MULTIKILL_TABLES["multikillmessage"])
+    ref = _class_ref(p, cls)
+    script = Script(p.C) if ref else None
     window = 3.0 / (speed or 1.0)
+    broken = U.kill_count_broken(msgs, speed or 1.0)      # dying in between starts the count over
     level, last, add = 0, -1e9, []
     for t, is_kill, _v in U.own_kills_detail(msgs):
         if not is_kill:
             level = 0
             continue
-        level = level + 1 if t - last < window else 0
+        level = level + 1 if t - last < window and not broken(last, t) else 0
         last = t
-        if level and table.get(level):
+        if level:                       # the class's own text; the levels it knows no text for are silent
+            text = script.text(*ref, level, None, None, None) if ref else None
+            if text is None:
+                text = U.display(table[level]) + "!" if table.get(level) else ""
             add.append({"t": t, "where": "hud", "class": cls, "switch": level, "recorder": False, "who": "",
-                        "text": U.display(table[level]) + "!", "client": True})
+                        "text": text, "client": True})
     for m in add:
         U.refresh_calls([m], "")
     msgs.extend(add)
     msgs.sort(key=lambda m: m["t"])
 
 
-def direct_scan(path, player=None):
-    """dict in the shape of ut99_dem2video.parse_scan_log, plus 'direct': True and timings"""
+def direct_scan(path, player=None, on_progress=None):
+    """dict in the shape of ut99_dem2video.parse_scan_log, plus 'direct': True and timings.
+    on_progress(bytes) is called while the demo is read, with how far it is."""
     import ut99_dem2video as U
     path = Path(path)
     t0 = time.time()
     c = _Col()
-    p = Parse(str(path), on_rpc=c.on_rpc, on_prop=c.on_prop, on_open=c.on_open, lean=True)
+    p = Parse(str(path), want_props=c.PROPS, on_rpc=c.on_rpc, on_prop=c.on_prop, on_open=c.on_open, lean=True)
+    p.on_progress = on_progress
+    p.on_restart = c.__init__
     p.run()
     took = time.time() - t0
     names = _pkg_names(p)
@@ -132,7 +152,7 @@ def direct_scan(path, player=None):
     if player is None:
         player = U.demo_player(path.name)
     res = {"start": True, "end": True, "total": round(p.t, 6), "messages": [], "progress": [],
-           "warnings": [], "hooked": bool(p.mine), "game_speed": None, "hook_version": 0,
+           "warnings": [], "hooked": p.hooked, "game_speed": None, "hook_version": 0,
            "direct": VERSION}
     wl = p.welcome or ""
     mm = re.search(r"LEVEL=(\S+)", wl)
@@ -140,14 +160,20 @@ def direct_scan(path, player=None):
         res["map"] = mm.group(1)
     for m in raw:
         txt = (m.get("text") or "").strip()
-        if any(abs(m["t"] - o["t"]) < 1.0 and o["class"] == m["class"] and o["switch"] == int(m["switch"])
+        if any(o["t"] == m["t"] and o["class"] == m["class"] and o["switch"] == int(m["switch"])
                and o["text"] == txt for o in res["messages"][-6:]):
-            continue  # the same message delivered twice (same rule as the UT scan)
+            continue  # the same message twice (a later one is a real second message: resent bunches are
+                      # already dropped by their sequence number)
         d = {"t": m["t"], "where": "hud", "class": m["class"], "switch": int(m["switch"]),
              "recorder": bool(m["recorder"]), "who": (m.get("who") or "").strip(), "text": txt}
         U.refresh_calls([d], player)
         res["messages"].append(d)
-    res["game_speed"] = round(float(c.td), 3) if c.td and 0.5 <= c.td <= 2.5 else 1.0
+    # the speed that held longest; one never sent is the default 1.0
+    held = {}
+    for (t, v), (t2, _v) in zip(c.td, c.td[1:] + [(p.t, 0)]):
+        v = round(float(v), 3); held[v] = held.get(v, 0.0) + t2 - t
+    td = max(held, key=held.get) if held else 1.0
+    res["game_speed"] = td if 0.5 <= td <= 2.5 else 1.0
     _client_multikills(res["messages"], p, res["game_speed"], U)
     if len(res["messages"]) > 1:
         U.derive_multikills(res["messages"], res["game_speed"])
@@ -155,8 +181,14 @@ def direct_scan(path, player=None):
         res["warnings"].append("WARN packages not found: " + ", ".join(sorted(set(p.missing))))
     if p.errors:
         res["warnings"].append(f"WARN {p.errors} parts of the demo could not be read")
+    if p.C.bad:
+        res["warnings"].append("WARN fields that could not be read: " + ", ".join(sorted(".".join(b) for b in p.C.bad)))
+    if p.gaps:
+        res["warnings"].append(f"WARN data is missing at {p.gaps} places in the demo")
+    if p.left:
+        res["warnings"].append(f"WARN the demo is {'damaged' if p.damaged else 'cut off'}: its last {p.left} bytes are not read")
     res.update(demo=path.name, seconds=round(took, 2), stalled=False, demo_path=str(path),
-               parse_errors=p.errors, missing_packages=sorted(set(p.missing)))
+               parse_errors=p.errors + p.gaps + len(p.C.bad), missing_packages=sorted(set(p.missing)))
     return res
 
 
