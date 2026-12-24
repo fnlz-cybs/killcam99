@@ -800,6 +800,11 @@ def add_streaks(msgs: list[dict], window: float = 3.0, sure: float = 2.6) -> Non
         return m["class"].endswith("KillerMessagePlus")
 
     multis = sorted((m for m in msgs if m["class"].endswith("MultiKillMessage")), key=lambda m: m["t"])
+    scheme = core.MULTIKILL_TABLES["mmultikillmessage" if any(m["call"] == "megakill" for m in multis)
+                                   else "multikillmessage"]
+    levels: dict[str, int] = {}
+    for lv, c in sorted(scheme.items()):
+        levels.setdefault(c, lv)
     taken: set[int] = set()
     for m in multis:
         kills = sorted((k for k in msgs if is_kill(k)), key=lambda k: k["t"])
@@ -837,7 +842,7 @@ def add_streaks(msgs: list[dict], window: float = 3.0, sure: float = 2.6) -> Non
     for m in multis:
         chain: list[list] = []
         for k in reversed([k for k in kills if k[0] <= m["t"]]):
-            if chain and (chain[0][0] - k[0] > window + 0.4 or len(chain) > LEVELS.get(m["call"], 1)):
+            if chain and (chain[0][0] - k[0] > window + 0.4 or len(chain) > levels.get(m["call"], 1)):
                 break
             chain.insert(0, list(k))
         m["chain"] = chain
@@ -845,14 +850,12 @@ def add_streaks(msgs: list[dict], window: float = 3.0, sure: float = 2.6) -> Non
         botpack = core.MULTIKILL_TABLES["multikillmessage"].get(len(chain) - 1)
         if botpack and botpack != m["call"]:
             m["alt_call"] = botpack
-    scheme = core.MULTIKILL_TABLES["mmultikillmessage" if any(m["call"] == "megakill" for m in multis)
-                                   else "multikillmessage"]
     # A level that WAS read proves the levels below it, at the kills before it (like sprees): an
     # Ultra Kill means there was a Double Kill and a Multi Kill on the way, even when those texts
     # were hidden. Only when the streak's kills add up to exactly that level.
     for m in list(multis):
         chain = m.get("chain") or []
-        if len(chain) - 1 != LEVELS.get(m["call"], 0) or len(chain) < 3:
+        if len(chain) - 1 != levels.get(m["call"], 0) or len(chain) < 3:
             continue
         for lvl in range(1, len(chain) - 1):
             t = chain[lvl][0]
@@ -866,11 +869,13 @@ def add_streaks(msgs: list[dict], window: float = 3.0, sure: float = 2.6) -> Non
     # known. If the line was unreadable in between, the earlier kill may have happened well before
     # its first readable moment, and the gap only looks short.
     until = {k["t"]: k.get("until", k["t"]) for k in msgs if is_kill(k)}
+    back = [m["t"] + core.RESPAWN_DELAY for m in msgs if m["class"].endswith("VictimMessage")]  # respawned: starts over
     level, chain = 0, []
     for i, (t, victim) in enumerate(kills):
         if (i and t - kills[i - 1][0] < sure and t in solid and kills[i - 1][0] in solid
                 and victim != kills[i - 1][1] and not names_alike(victim, kills[i - 1][1])
-                and until.get(kills[i - 1][0], kills[i - 1][0]) >= t - 0.6):
+                and until.get(kills[i - 1][0], kills[i - 1][0]) >= t - 0.6
+                and not any(kills[i - 1][0] < x <= t for x in back)):
             level += 1
         else:
             level, chain = 0, []

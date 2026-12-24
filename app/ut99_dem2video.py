@@ -2305,9 +2305,13 @@ def msg_call(cls: str, switch: int, text: str) -> str | None:
             table = MULTIKILL_TABLES.get(short, MULTIKILL_TABLES["mmultikillmessage"])
             return table.get(switch)
         return None
+    if short.startswith(("killermessage", "victimmessage")) or "deathmessage" in short:
+        return None  # names a player, never an announcer call
     low = text.lower()
     if "ended by" in low or "was ended" in low:
         return None
+    if "killingspree" in short and " is " in low:
+        low = low[low.rindex(" is "):]  # without the player's name
     t = re.sub(r"[^a-z]", "", low)
     for word, call in CALL_WORDS:
         if word in t:
@@ -2390,10 +2394,49 @@ def own_kill_times(messages: list[dict]) -> list[float]:
     return [t for t, k in own_kill_events(messages) if k]
 
 
+RESPAWN_DELAY = 1.0   # InstaGibPlus: game seconds a dead player waits at least before respawning
+
+
+def own_deaths(messages: list[dict]) -> list[tuple[float, int]]:
+    """Your own deaths as [(demo time, place in the message list)]: 'You were killed by X'
+    (VictimMessage), or a death message about you in which you killed nobody else."""
+    out = []
+    for i, m in enumerate(messages):
+        c = m["class"].lower()
+        if m["t"] >= 0 and ("victimmessage" in c or (
+                m.get("recorder") and "deathmessage" in c and int(m["switch"]) not in (0, 8))):
+            out.append((m["t"], i))
+    return out
+
+
+def kill_count_broken(messages: list[dict], speed: float):
+    """Returns broken(prev, k): was the last kill forgotten between two of your kills in a row?
+    Botpack's TournamentPlayer forgets it when you die (state Dying, BeginState: LastKillTime = 0).
+    InstaGibPlus replaces that state and forgets it when you respawn (EndState): a kill in the moment
+    of your death (a trade) still counts on, and a trade is itself forgotten at the respawn. The mod is
+    known by its package, not by its death message: 2k4Combos and older versions send another one."""
+    igplus = any(m["class"].lower().startswith("instagibplus") for m in messages)
+    if igplus:
+        back = [t + RESPAWN_DELAY / speed for t, _i in own_deaths(messages)]
+        return lambda prev, k: any(prev < t <= k for t in back)
+    deaths = own_deaths(messages)
+    place: dict[float, list[int]] = {}
+    for i, m in enumerate(messages):
+        if m.get("recorder") and "killermessage" in m["class"].lower():
+            place.setdefault(m["t"], []).append(i)
+
+    def broken(prev: float, k: float) -> bool:
+        # in the same instant the order of the messages decides
+        p, q = place.get(prev, [-1]), place.get(k, [-1])
+        first, last = ((prev, p[-1]), (k, q[0])) if prev < k else ((prev, p[0]), (k, q[-1]))
+        return any(first < d < last for d in deaths)
+    return broken
+
+
 def derive_multikills(messages: list[dict], speed: float | None = None) -> None:
     """UT does not send multi kills from the server: the PLAYING client counts them itself
     (Botpack DeathMessagePlus.ClientReceive: a kill less than 3 s of game time after your previous
-    one raises the level). During demo playback that count is redone with the playback clock, so
+    one raises the level; dying in between starts it over, see kill_count_broken). During demo playback that count is redone with the playback clock, so
     a fast scan or a slow-motion playback gets them wrong (Acrony's 'Monster Kills' at 20x).
     So the multi kill messages are ignored and the levels are recomputed from your kill times,
     exactly like the game does, on the demo's own clock. The announcer scheme (Botpack, the
@@ -2415,12 +2458,13 @@ def derive_multikills(messages: list[dict], speed: float | None = None) -> None:
     if speed is None:
         speed = game_speed(messages) or 1.0
     window = 3.0 / speed  # the game's 3 s are game seconds; the demo counts real seconds
+    broken = kill_count_broken(messages, speed)
     level, last, chain = 0, -1e9, []
     for k, is_kill, victim in events:
         if not is_kill:          # suicide: the count starts over (the game keeps LastKillTime)
             level, chain = 0, []
             continue
-        if k - last < window:
+        if k - last < window and not broken(last, k):
             level += 1
         else:
             level, chain = 0, []
@@ -2468,7 +2512,17 @@ def demo_player(name: str) -> str:
 
 def same_player(a: str, b: str) -> bool:
     norm = lambda x: re.sub(r"[^a-z0-9]", "", x.lower())
-    return bool(a and b) and norm(a) == norm(b)
+    return bool(a and b) and (norm(a) == norm(b) if norm(a) and norm(b) else a.lower() == b.lower())
+
+
+def delivered_twice(messages: list[dict], t: float, cls: str, sw: int, who: str, text: str) -> bool:
+    """Is this the same message as one just before? Not when the player took and dropped the flag
+    again in between (a real second message has its own time)."""
+    recent = messages[-6:]
+    return any(abs(t - o["t"]) < 1.0 and o["class"] == cls and o["switch"] == sw and o["text"] == text
+               and not (cls.lower().endswith(".ctfmessage") and abs(t - o["t"]) > 0.005 and any(
+                   x["class"] == cls and x["switch"] != sw and x["who"] == who for x in recent[i + 1:]))
+               for i, o in enumerate(recent))
 
 
 def parse_scan_log(text: str, player: str = "") -> dict:
@@ -2509,8 +2563,7 @@ def parse_scan_log(text: str, player: str = "") -> dict:
             m = re.match(r"MSG t=([-\d.]+) where=(\S+) class=(\S+) switch=(-?\d+) recorder=(\S+) who=(.*?) text=(.*)$", body)
             if m:
                 t, where, cls, sw, rec, who, txt = m.groups()
-                if any(abs(float(t) - o["t"]) < 1.0 and o["class"] == cls and o["switch"] == int(sw)
-                       and o["text"] == txt.strip() for o in res["messages"][-6:]):
+                if delivered_twice(res["messages"], float(t), cls, int(sw), who.strip(), txt.strip()):
                     continue  # the same message delivered twice
                 m = {"t": float(t), "where": where, "class": cls, "switch": int(sw),
                      "recorder": rec.lower() == "true", "who": who.strip(), "text": txt.strip()}
@@ -2918,6 +2971,7 @@ def carrier_kill_times(messages: list[dict]) -> set[float]:
 
 CAPRUN_MIN_DEFAULT = 7.0   # score a capture run needs to be a moment (the app's default; on the
                            # 59 test demos: 11 of the 38 captures, every one with a story)
+CAP_TAIL = 5.0             # a capture this soon after a clip's end is kept in it
 CAPRUN_MAX_LEAD = 75.0     # a run's clip starts at most this long before the capture
 _FLAG_COL = re.compile(r"\b(red|blue|green|gold)\b", re.I)
 _MULTI_POINTS = {"doublekill": 1.0, "multikill": 2.0, "megakill": 2.5, "ultrakill": 3.0, "monsterkill": 4.0,
@@ -2954,10 +3008,12 @@ def capture_runs(messages: list[dict]) -> list[dict]:
                 run["carry_from"] = m["t"]
             else:
                 run = {"col": col, "t_pick": m["t"], "carry_from": m["t"], "carried": 0.0, "base": sw == 6,
-                       "regained": 0, "dropped_at": None, "standoff": False}
+                       "regained": 0, "dropped_at": None, "held": [],
+                       "standoff": any(v in ("carried", "dropped") for k, v in state.items() if k != col)}
         elif rec and sw == 2 and run and col == run["col"]:
             run["carried"] += m["t"] - run["carry_from"]
             run["dropped_at"] = m["t"]
+            run["held"].append((run["carry_from"], m["t"]))
         elif sw in (1, 3, 5) and run and col == run["col"]:
             run = None                       # their flag went home
         elif run and run.get("dropped_at") is not None and sw in (4, 6) and col == run["col"] and not rec:
@@ -2973,7 +3029,7 @@ def capture_runs(messages: list[dict]) -> list[dict]:
             reasons = []
             pts = min(carried, 40.0) / 10.0
             reasons.append((f"carried the flag {carried:.0f} s", round(pts, 1)))
-            ks = [k for k in kills if t0 - 0.2 <= k <= t_cap]
+            ks = [k for k in kills if any(x - 0.2 <= k <= y for x, y in run["held"] + [(run["carry_from"], t_cap)])]
             if ks:
                 reasons.append((f"{len(ks)} kill{'s' * (len(ks) > 1)} with the flag", 1.5 * len(ks)))
             on_way = [c for t, c in calls if t0 - 0.2 <= t <= t_cap + 0.5]
@@ -3027,17 +3083,15 @@ def kill_rushes(messages: list[dict], count: int, window: float) -> list[list[fl
     times. The game's multi kill starts over after a gap of 3 game seconds, so 8 kills in 20 seconds
     can pass with nothing higher than a Double Kill; this finds those."""
     kills = own_kill_times(messages)
-    out, i = [], 0
-    while count > 1 and i + count <= len(kills):
-        if kills[i + count - 1] - kills[i] > window:
-            i += 1
-            continue
+    spans: list[list[int]] = []
+    for i in range(len(kills) - count + 1 if count > 1 else 0):
         j = i + count - 1
-        while j + 1 < len(kills) and kills[j + 1] - kills[j + 2 - count] <= window:
-            j += 1
-        out.append(kills[i:j + 1])
-        i = j + 1
-    return out
+        if kills[j] - kills[i] <= window:
+            if spans and i <= spans[-1][1]:
+                spans[-1][1] = j
+            else:
+                spans.append([i, j])
+    return [kills[a:b + 1] for a, b in spans]
 
 
 def wanted_events(messages: list[dict], args) -> list[tuple[float, list[str], float]]:
@@ -3052,7 +3106,8 @@ def wanted_events(messages: list[dict], args) -> list[tuple[float, list[str], fl
        Each of the three falls back to --combo-on (default Multi Kill or higher).
     5. your capture runs scoring at least --caprun-min (capture_runs);
     6. your captures with a multi kill matching --capmulti-on in the sequence (captures_with_multi);
-    7. --rush-kills kills within --rush-window seconds that no clip of 1-6 covers (kill_rushes).
+    7. --rush-kills kills within --rush-window seconds that no clip of 1-6 shows whole (kill_rushes);
+    8. your own capture during a clip, or up to CAP_TAIL seconds after it when you had the flag by then.
     With --capmulti-only, 6 is the only thing that counts."""
     capmulti = getattr(args, "capmulti_on", None) or ""
     with_multi = captures_with_multi(messages, capmulti, getattr(args, "capmulti_lead", 20.0)) if capmulti else []
@@ -3111,14 +3166,21 @@ def wanted_events(messages: list[dict], args) -> list[tuple[float, list[str], fl
                 continue
             key_of[key] = len(out)
         out.append((t, names, until))
-    # 7. kill rushes: one that a clip already shows (3 of 4 kills or more) adds nothing
+    # 7. kill rushes: one that a clip already shows whole adds nothing; one it cuts off makes it longer
     rush = int(getattr(args, "rush_kills", 0) or 0)
     if rush > 1:
         have = merge_parts(messages, out, args)
         for ks in kill_rushes(messages, rush, getattr(args, "rush_window", 20.0)):
-            if not any(sum(a <= k <= b for k in ks) >= 0.75 * len(ks) for a, b, _n, _t in have):
+            if not any(all(a <= k <= b for k in ks) for a, b, _n, _t in have):
                 out.append((ks[0], [f"rush*{len(ks)}"], ks[-1]))
         out.sort(key=lambda e: e[0])
+    # a capture of yours in a clip, or whose run a clip would cut off just before it, belongs to it
+    have = merge_parts(messages, out, args)
+    for r in capture_runs(messages):
+        p = next((p for p in have if r["t_pick"] <= p[1] and p[0] <= r["t_cap"] <= p[1] + CAP_TAIL), None)
+        if p and (r["t_cap"] > p[1] or not {"capture", "caprun"} & set(p[2])):
+            out.append((min(r["t_cap"], p[1]), ["capture"], r["t_cap"]))
+    out.sort(key=lambda e: e[0])
     return out
 
 
@@ -3151,7 +3213,7 @@ def merge_parts(messages: list[dict], events: list[tuple[float, list[str], float
     """Events (see wanted_events) -> parts [start, end, names, demo time of the first call], with
     the lead-in and run-out; parts that touch become one."""
     kills = sorted(m["t"] for m in messages if m["t"] >= 0 and (
-        ("killermessage" in m["class"].lower() and m.get("recorder"))
+        ("killermessage" in m["class"].lower() and m.get("recorder") and int(m["switch"]) != 1)
         or (m["own"] and m["call"])))
     parts: list[list] = []
     for t, names, until in events:
@@ -3164,6 +3226,12 @@ def merge_parts(messages: list[dict], events: list[tuple[float, list[str], float
                 last = k
         a = max(0.0, min(first - 3.0, t - args.part_before))
         b = max(last, until) + args.part_after
+        # never start or stop in the middle of a multi kill (Multi Kill or higher)
+        a = max(0.0, min([a] + [m["chain"][0][0] - 3.0 for m in messages if len(m.get("chain") or []) >= 3
+                                and m["chain"][0][0] < a <= m["t"]]))
+        while more := [m["t"] + 3.0 for m in messages if len(m.get("chain") or []) >= 3
+                       and m["chain"][0][0] <= b < m["t"]]:
+            b = max(more)
         if parts and a <= parts[-1][1] + 3.0:
             parts[-1][1] = max(parts[-1][1], b)
             parts[-1][2] += names

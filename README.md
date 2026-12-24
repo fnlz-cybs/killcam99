@@ -309,7 +309,7 @@ three tabs:
 
 | Tab | Settings |
 |---|---|
-| **Clips** | Which announcer calls make a clip: Mega/Ultra/Monster/Ludicrous Kill, Holy Shit, Multi Kill; Killing Spree, Rampage, Dominating, Unstoppable, Godlike, Wicked Sick. **Combos**: three rows, each with its own starting multi kill: *[Ultra Kill ▾] or higher, then you return your flag* (within N s), *… then you capture* (within N s), *… in which you kill the enemy flag carrier*. The dropdown offers Multi Kill to Holy Shit (default Ultra Kill); the chosen one and every higher one count. Combos are separate from the clip ticks on the left. **Capture runs**: captures that score at least N points for what happened on the way. **Captures with a multi kill**: every capture with at least the chosen multi kill (default Ultra Kill) between N s before you take the flag (20) and the capture, however long the run is; *Search only for these captures* switches everything else off (also above the list on the Demos page). **Kill rush**: at least N kills (8) within N seconds (20), left out when another clip already shows it. |
+| **Clips** | Which announcer calls make a clip: Mega/Ultra/Monster/Ludicrous Kill, Holy Shit, Multi Kill; Killing Spree, Rampage, Dominating, Unstoppable, Godlike, Wicked Sick. **Combos**: three rows, each with its own starting multi kill: *[Ultra Kill ▾] or higher, then you return your flag* (within N s), *… then you capture* (within N s), *… in which you kill the enemy flag carrier*. The dropdown offers Multi Kill to Holy Shit (default Ultra Kill); the chosen one and every higher one count. Combos are separate from the clip ticks on the left. **Capture runs**: captures that score at least N points for what happened on the way. **Captures with a multi kill**: every capture with at least the chosen multi kill (default Ultra Kill) between N s before you take the flag (20) and the capture, however long the run is; *Search only for these captures* switches everything else off (also above the list on the Demos page). **Kill rush**: at least N kills (8) within N seconds (20), left out when another clip shows all of it (a clip that shows only a part is made longer). |
 | **Length and output** | Seconds before the streak / after the last kill, settle time after a jump, MP4 or MKV, quality (High/Normal/Small), and *Record choppy moments again at the end of the queue* (on). |
 | **Speed and sound** | Demos searched at the same time (Auto = what the CPU can carry), search speed (× real time), recording device. |
 | **Folders** | Demos, recordings, clips. *Housekeeping*: delete temporary recordings; **Delete all demo scans** (start over: every demo goes back to *Not looked at*; clips and the record of what was recorded stay; OBS readings are not touched; asks first; the next search is compared with the results from before, see [Comparing results](#comparing-results)). |
@@ -533,7 +533,11 @@ sequenceDiagram
 - a capture with a multi kill (`--capmulti-on`) runs from `--capmulti-lead` seconds before you take the flag to the
   capture; `--capmulti-only` makes these the only moments;
 - a kill rush (`--rush-kills` within `--rush-window` seconds) catches streaks the game's 3 second multi kill rule
-  breaks up; it is left out when another part already covers it;
+  breaks up; it is left out when another part shows all of it, and makes a part longer that
+  would cut it off;
+- a multi kill starts over when you die, like in the game: in plain UT at your death, with InstaGibPlus at the
+  respawn, so a kill in the moment of your death still counts on;
+- a part never starts or stops in the middle of a Multi Kill or higher, nor just before your own capture;
 - a multi kill called more than once in a part gets its count in the name: every call counts, so 7 kills in one
   streak (Monster Kill at the 5th, 6th and 7th) are `x3 Monster Kill`, like three separate Monster Kills are;
 - overlapping parts are merged so nothing is recorded twice;

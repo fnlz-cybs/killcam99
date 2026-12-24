@@ -424,7 +424,8 @@
     Kill rush     at least 8 kills within 20 seconds (you can change both). The
                   game starts its multi kill count over after a gap of 3
                   seconds, so a rush like that can pass with only a Double
-                  Kill. Left out when another clip already shows it.
+                  Kill. Left out when another clip shows all of it; a clip that
+                  shows only a part of it is made longer.
     Only your own announcer calls count, so other players' sprees never make
     a clip. A multi kill counts by the name the game showed: some mods name
     kill counts differently (one calls 4 kills a Mega Kill, plain UT calls
