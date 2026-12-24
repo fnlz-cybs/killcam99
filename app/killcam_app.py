@@ -744,7 +744,7 @@ def rerecord_moments(ids: list[int], choppy: bool) -> tuple[dict | None, str]:
     again). Each clip leads back to its demo and the call it was made for; those moments are
     recorded as picked moments and the new clip takes the old one's place (same file, same entry).
     Returns ({demo path: [{t, part, labels}]}, job title) or (None, why not)."""
-    store = core.ClipStore(cfg.out())
+    store = CLIPS["store"] or core.ClipStore(cfg.out())  # the ids are places in the list the page shows
     items = [x for x in store.items if x.get("source") == "demo" and x.get("status") != "deleted"
              and x.get("t_call") is not None and (x["id"] in ids or (choppy and x.get("choppy")
                                                                      and x.get("status") != "rejected"))]

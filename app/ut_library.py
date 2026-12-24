@@ -191,15 +191,22 @@ def cache_entries(root: Path) -> list[tuple[Path, str]]:
     """(file, real file name) of every package in a UT cache folder (Cache, Cache1, ...)."""
     out = []
     for sub in sorted(root.glob("Cache*")):
-        ci = sub / "cache.ini"
-        if not (sub.is_dir() and ci.exists()):
-            continue
-        for line in ci.read_text(encoding="latin-1", errors="replace").splitlines():
-            m = re.match(r"\s*([0-9A-Fa-f]{32})\s*=\s*(.+?)\s*$", line)
-            if m:
-                f = sub / f"{m.group(1).upper()}.uxx"
-                if f.exists():
-                    out.append((f, m.group(2)))
+        out += cache_folder_entries(sub)
+    return out
+
+
+def cache_folder_entries(sub: Path) -> list[tuple[Path, str]]:
+    """The same for one cache folder, whatever its name."""
+    out = []
+    ci = sub / "cache.ini"
+    if not (sub.is_dir() and ci.exists()):
+        return out
+    for line in ci.read_text(encoding="latin-1", errors="replace").splitlines():
+        m = re.match(r"\s*([0-9A-Fa-f]{32})\s*=\s*(.+?)\s*$", line)
+        if m:
+            f = sub / f"{m.group(1).upper()}.uxx"
+            if f.exists():
+                out.append((f, m.group(2)))
     return out
 
 
@@ -341,11 +348,12 @@ def roots_to_read() -> list[dict]:
 def entries_of(root: Path) -> list[tuple[Path, str, bool]]:
     """(file, real file name, came from a cache folder) for every package in one place."""
     out = [(p, n, True) for p, n in cache_entries(root)]
-    for cd in ini_cache_dirs(root):  # a CachePath= outside the usual Cache folder
-        if (cd / "cache.ini").exists() and cd.parent != root:
-            out += [(p, n, True) for p, n in cache_entries(cd.parent) if p.parent == cd]
-    if (root / "cache.ini").exists():  # the folder itself is a cache folder
-        out += [(p, n, True) for p, n in cache_entries(root.parent) if p.parent == root]
+    read = {os.path.normcase(sub) for sub in root.glob("Cache*")}
+    # a CachePath= outside the usual Cache folder, or the folder itself is a cache folder
+    for cd in [*ini_cache_dirs(root), root]:
+        if os.path.normcase(cd) not in read:
+            read.add(os.path.normcase(cd))
+            out += [(p, n, True) for p, n in cache_folder_entries(cd)]
     if is_ut_root(root):
         out += [(p, n, False) for p, n in folder_entries(root)]
     elif not (root / "Cache" / "cache.ini").exists():

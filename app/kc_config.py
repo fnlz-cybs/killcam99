@@ -333,7 +333,8 @@ def ut_installs(include_saved: bool = True, include_ignored: bool = False) -> li
         seen.add(k)
         out.append((r, why))
     docs = home() / "Documents" / "UnrealTournament"  # 469 can keep a per-user Cache there
-    if (docs / "Cache" / "cache.ini").exists() and _key(docs) not in seen and _key(docs) not in ignored:
+    if (docs / "Cache" / "cache.ini").exists() and _key(docs) not in seen \
+            and (include_ignored or _key(docs) not in ignored):
         out.append((docs, "Documents"))
     return out
 

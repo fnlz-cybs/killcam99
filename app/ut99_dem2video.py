@@ -5039,11 +5039,34 @@ def problem_text(c: dict, fps: float) -> str:
     return choppy_text(c["fc"], fps) if c.get("fc") else ""
 
 
+def move_clip(src: Path, dst: Path) -> None:
+    """Move a finished clip into place, over the one that is there. Also between drives (Clips can be
+    on another one than the temporary recordings), where dst is only replaced by a complete file."""
+    import errno
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.replace(src, dst)
+        return
+    except OSError as e:
+        if e.errno != errno.EXDEV and getattr(e, "winerror", None) != 17:
+            raise
+    part = dst.with_name(dst.name + ".part")
+    try:
+        shutil.copyfile(src, part)
+        os.replace(part, dst)
+    except OSError:
+        part.unlink(missing_ok=True)
+        raise
+    try:
+        src.unlink()
+    except OSError:
+        pass  # the clip is in place; the copy goes with the temporary recordings
+
+
 def keep_held_choppy(args, c: dict, why: str) -> None:
     """A choppy or stalled part that could not be recorded again: keep its first recording, flagged."""
     try:
-        c["dst"].parent.mkdir(parents=True, exist_ok=True)
-        os.replace(c["file"], c["dst"])
+        move_clip(c["file"], c["dst"])
     except OSError as e:
         say(f"  {c['dst'].name}: could not keep the first recording ({e})")
         return
@@ -5163,14 +5186,17 @@ def cut_parts(ffmpeg: str, video: Path, audio: Path | None, audio_offset: float,
         say(f"  part {n + 1}: demo {fmt_dur(t_s)}-{fmt_dur(t_e)} -> {label}"
             + (f"  (seen while recording: {', '.join(got)})" if got else "  (call not seen again while recording)"))
         dst = part_clip_path(demo, (a, b, names, t_call), args)
-        if not cut_span(ffmpeg, video, va, length, dst, enc_args, audio, audio_offset, args.format,
+        # cut next to the recordings and moved into place when it is final: a clip that is recorded
+        # again stays until then, also when the new one is choppy, fails, or the job is stopped
+        cut = args.out / "_work" / "cut" / dst.name
+        if not cut_span(ffmpeg, video, va, length, cut, enc_args, audio, audio_offset, args.format,
                         cover_marker=version < 16 or n not in pos):
             continue
         out.append(dst)
         # quality check: are the announcer calls where they belong, and is the picture smooth?
         verdict = []
         if tpl:
-            heard, total, detail = check_clip(ffmpeg, dst, tpl, [((x["t"] - t_s) / rate, x["call"]) for x in live])
+            heard, total, detail = check_clip(ffmpeg, cut, tpl, [((x["t"] - t_s) / rate, x["call"]) for x in live])
             if total:
                 verdict.append(f"calls heard at the right moment {heard}/{total}")
                 # small calls (Double Kill, Killing Spree) often drown in gunfire: tested on 1.3.2
@@ -5183,7 +5209,7 @@ def cut_parts(ffmpeg: str, video: Path, audio: Path | None, audio_offset: float,
                     verdict.append("CHECK: most calls not heard where expected, the cut may be off")
         if scan_msgs is None:
             scan_msgs = (load_scan(demo, args) or {}).get("messages") or []
-        fc = frame_check(ffmpeg, dst, args.fps, death_spans(scan_msgs or info[n]["live"], t_s, t_e, rate))
+        fc = frame_check(ffmpeg, cut, args.fps, death_spans(scan_msgs or info[n]["live"], t_s, t_e, rate))
         timing = "marker" if n in pos else "log"
         key = (demo.name, round(t_call, 2))
         prev = getattr(args, "choppy_prev", {}).get(key)
@@ -5193,28 +5219,35 @@ def cut_parts(ffmpeg: str, video: Path, audio: Path | None, audio_offset: float,
                 and not getattr(args, "power", False):
             # hold it back: recorded again at the end of the queue, with more power
             hold = args.out / "_work" / "choppy" / dst.name
-            hold.parent.mkdir(parents=True, exist_ok=True)
-            os.replace(dst, hold)
+            move_clip(cut, hold)
             args.choppy.append({"demo": demo, "part": parts[n], "file": hold, "dst": dst, "fc": fc, "t_s": t_s,
                                 "t_e": t_e, "label": label, "names": names, "t_call": t_call,
                                 "verdict": verdict, "timing": timing, "stalled": stalled, "rate": rate})
             say(f"    check: {problem_text(cur, args.fps)}; recorded again at the end of the queue")
             continue
         both = False
+        older = prev is not None and take_badness(prev) < take_badness(cur)  # the first recording was better
+        try:
+            move_clip(prev["file"] if older else cut, dst)
+        except OSError as e:
+            say(f"  part {n + 1}: could not put {dst.name} in place (is it open in a player?): {e}")
+            out.remove(dst)
+            continue
         if prev is not None:
             prev["resolved"] = True
             both = choppy and bool(prev.get("fc")) and not prev["fc"]["ok"]
-            if take_badness(prev) < take_badness(cur):
-                os.replace(prev["file"], dst)  # the first recording was better: keep that one
+            if older:
                 say("    the first recording was better; that one is kept")
                 fc, t_s, t_e, verdict, timing = prev["fc"], prev["t_s"], prev["t_e"], prev["verdict"], prev["timing"]
                 stalled, rate = prev.get("stalled"), prev.get("rate", rate)
                 choppy = fc is not None and not fc["ok"]
+                old = cut
             else:
-                try:
-                    prev["file"].unlink()
-                except OSError:
-                    pass
+                old = prev["file"]
+            try:
+                old.unlink()
+            except OSError:
+                pass
         if stalled:
             verdict.append(problem_text({"stalled": stalled}, args.fps))
         if choppy:
@@ -5785,7 +5818,8 @@ class ClipStore:
         x = self.items[i]
         return self.path_of(x) if self.path_of(x).exists() else self.rejected_path(x)
 
-    def save(self) -> None:
+    def save(self, changed: list | tuple = ()) -> None:
+        """Write the list. changed: the entries whose keep / reject / delete is what is being saved."""
         import json
         keep = [{k: v for k, v in x.items() if k not in ("id", "stamp", "playable", "size")}
                 for x in self.items + self.deleted]
@@ -5795,6 +5829,13 @@ class ClipStore:
             fresh = json.loads(self.idx.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             fresh = []
+        # a clip a job recorded again since: its new entry counts, with the choice just made here
+        newer = {x.get("file"): x for x in fresh}
+        chosen = {x["file"] for x in changed}
+        for i, x in enumerate(keep):
+            y = newer.get(x["file"])
+            if y and (y.get("created") or 0) > (x.get("created") or 0):
+                keep[i] = {**y, **{k: x[k] for k in ("status", "deleted_at") if k in x and x["file"] in chosen}}
         keep += [x for x in fresh if x.get("file") not in mine
                  and (x.get("status") == "deleted" or self.path_of(x).exists() or self.rejected_path(x).exists())]
         tmp = self.idx.with_suffix(".tmp")
@@ -5815,7 +5856,7 @@ class ClipStore:
                 except OSError as e:
                     return False, f"could not move the clip (is it open in a player?): {e}"
             x["status"] = want
-            self.save()
+            self.save([x])
         return True, want
 
     def delete(self, ids: list[int]) -> tuple[int, int, list[str]]:
@@ -5840,9 +5881,10 @@ class ClipStore:
                 else:
                     x["status"], x["deleted_at"] = "deleted", time.time()
                     n += 1
-            self.deleted += [x for x in self.items if x.get("status") == "deleted"]
+            gone = [x for x in self.items if x.get("status") == "deleted"]
+            self.deleted += gone
             self.items = [x for x in self.items if x.get("status") != "deleted"]
-            self.save()
+            self.save(gone)
         return n, freed, problems
 
     def open(self, i: int, play: bool) -> None:

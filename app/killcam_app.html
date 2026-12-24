@@ -553,7 +553,8 @@ document.addEventListener("mouseover",e=>{const h=e.target.closest("[data-help]"
 document.addEventListener("focusin",e=>{const h=e.target.closest("[data-help]");if(h)setHelp(h.dataset.help)});
 
 // ---------------- state + health ----------------
-async function loadState(){S=await get("/api/state");document.body.classList.toggle("dev",!!S.settings.dev_mode);drawHealthBadge();drawBanner();drawBadges();drawGame();
+let SAVING=0,SETN=0;  // settings being saved; how many saves were sent
+async function loadState(){const n=SETN,s=await get("/api/state");if(S&&(SAVING||n!=SETN))s.settings=S.settings;S=s;document.body.classList.toggle("dev",!!S.settings.dev_mode);drawHealthBadge();drawBanner();drawBadges();drawGame();
  if(tab=="help")drawHealth();if(tab=="options")fillSettings();
  $("#demofolder").textContent=S.settings.demo_folder;$("#recfolder").textContent=S.settings.obs_folder;
  $("#s-demofolder").textContent=S.settings.demo_folder;$("#s-recfolder").textContent=S.settings.obs_folder;$("#s-outfolder").textContent=S.clips;
@@ -970,7 +971,7 @@ async function loadAudio(refresh){audioLoaded=true;const s=$("#audiodev");const 
  if(cur&&!r.devices.includes(cur))s.append(el("option",{value:cur},cur+" (not found now)"));s.value=cur;if(refresh)toast(plural(r.devices.length,"sound device")+" found")}
 $("#audiorefresh").onclick=()=>loadAudio(true);
 // several values go in one request: the server saves each request as a whole (read, change, write)
-let saveT=null;async function saveSettings(vals){Object.assign(S.settings,vals);const r=await post("/api/settings",{values:vals});if(r.ok){S.settings=r.settings;clearTimeout(saveT);saveT=setTimeout(()=>toast("Saved"),250);
+let saveT=null;async function saveSettings(vals){Object.assign(S.settings,vals);SAVING++;SETN++;let r;try{r=await post("/api/settings",{values:vals})}finally{SAVING--}if(r.ok){if(!SAVING)S.settings=r.settings;clearTimeout(saveT);saveT=setTimeout(()=>toast("Saved"),250);
  const ks=Object.keys(vals);if(ks.includes("dev_mode"))document.body.classList.toggle("dev",!!vals.dev_mode);
  if(ks.some(k=>["triggers","return_from","capture_from","carrier_from","return_on","return_window","capture_on","capture_window","carrier_kills","caprun_on","caprun_min","capmulti_on","capmulti_from","capmulti_lead","capmulti_only","rush_on","rush_kills","rush_window","part_before","part_after"].includes(k))){DEMOS=null;if(tab=="demos")loadDemos()}}}
 function saveSetting(k,v){return saveSettings({[k]:v})}
