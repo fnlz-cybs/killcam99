@@ -644,7 +644,7 @@ def compare_moments(old: list[dict], new: list[dict]) -> tuple[list[dict], int, 
 _REC_CACHE: dict = {}
 
 
-def recording_moments(rec: Path, stt, ns, obs_dir: Path, have: set[str]) -> list[dict]:
+def recording_moments(rec: Path, stt, ns, made: dict[str, list]) -> list[dict]:
     """The moments worth a clip in a recording that was read before, worked out from the saved
     reading with the current clip options (the reading itself is never repeated here)."""
     f = cfg.out() / "stream_scans" / (rec.stem + ".json")
@@ -675,7 +675,7 @@ def recording_moments(rec: Path, stt, ns, obs_dir: Path, have: set[str]) -> list
     ext = stream.clip_ext(rec, ns)
     return [{"t": t, "a": a, "b": b, "labels": [core.display(n) for n in names],
              "category": core.clip_category(names),
-             "done": core.same_moment_made(core.clip_dest(obs_dir, names, rec.stem, t, ext), have)}
+             "done": core.same_moment_made(core.clip_name(names, rec.stem, t, ext), made, "obs", rec)}
             for a, b, names, t in parts]
 
 
@@ -696,18 +696,13 @@ def list_recordings() -> dict:
     for x in core.ClipStore(cfg.out()).items:
         if x.get("source") == "obs":
             clips[x.get("origin", "")] = clips.get(x.get("origin", ""), 0) + 1
-    files = []
-    for p in folder.rglob("*"):
-        if p.suffix.lower() in core.VIDEO_EXTS and p.is_file() and not core.inside(p, cfg.out()):
-            files.append(p)
+    files = core.recording_files(folder, ns)
     files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
     cns = core_ns(st)
     cns.player = st.get("player") or ""
     cns.obs_reencode = st["obs_reencode"]
     cns.demos = [st["demo_folder"]]  # where the player name can be looked up
-    cd = core.clip_dirs(cfg.out())
-    have = {f.name.lower() for d in (cd["obs_clips"], cd["rejected"]) if d.is_dir() for f in d.rglob("*") if f.is_file()}
-    have |= {Path(x["file"]).name.lower() for x in core.ClipStore(cfg.out()).deleted}
+    made = core.clips_made(ns)
     rows = []
     for p in files[:400]:
         stt = p.stat()
@@ -717,7 +712,7 @@ def list_recordings() -> dict:
         if known:
             status = "changed" if known[0] != key else (
                 "waiting" if known[1] == "retry" else "read" if known[1] == "read" else "checked")
-        moments = recording_moments(p, stt, cns, cd["obs_clips"], have) if status in ("read", "checked") else []
+        moments = recording_moments(p, stt, cns, made) if status in ("read", "checked") else []
         start, exact = core.recording_start(p, 0)
         rows.append({"name": p.name, "path": str(p), "folder": str(p.parent.relative_to(folder)) if p.parent != folder else "",
                      "size": stt.st_size, "when": start if exact else stt.st_mtime, "status": status,
@@ -908,8 +903,7 @@ def forget_recorded(names: list[str] | None) -> tuple[int, int]:
         tmp = idx.with_suffix(".tmp")
         tmp.write_text(json.dumps(keep, indent=1), encoding="utf-8")
         os.replace(tmp, idx)
-    cd = core.clip_dirs(cfg.out())
-    exists = {f.name.lower() for d in (cd["clips"], cd["rejected"]) if d.is_dir() for f in d.rglob("*") if f.is_file()}
+    exists = {name for _rel, name in core.clip_files(cfg.out())}
     led = core.parts_ledger(ns)
     n_led = 0
     if led.exists():
@@ -1243,7 +1237,7 @@ class Handler(BaseHTTPRequestHandler):
             o = cfg.out()
             cd = core.clip_dirs(o)
             target = {"demos": Path(st["demo_folder"]), "recordings": Path(st["obs_folder"]),
-                      "clips": cd["clips"], "obs_clips": cd["obs_clips"], "scans": o / "scans", "all_clips": cfg.clips(),
+                      "scans": o / "scans", "all_clips": cfg.clips(),
                       "rejected": cd["rejected"], "app": cfg.ROOT, "log": cfg.LOG,
                       "game": cfg.game() or HERE, "packs": cfg.PACKS, "library_csv": lib.CSV}.get(what)
             if what == "file" and body.get("path"):

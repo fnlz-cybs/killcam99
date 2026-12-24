@@ -5,7 +5,8 @@ An installed copy looks like this; only the first three are meant to be seen:
     Killcam99\
       Killcam99.bat          start here
       README.txt             the manual
-      Clips\                 finished videos: Demos\<type>\, Recordings\, Rejected\
+      Clips\                 finished videos, all together; rejected ones in Rejected\
+                             (before 1.4.0: Demos\<kind>\, Recordings\<kind>\; those clips stay there)
       app\                   (hidden) everything else:
         *.py, *.html          the program          (APP)
         python\, tools\       portable Python, ffmpeg
@@ -114,7 +115,8 @@ def _merge(src: Path, dst: Path) -> None:
 
 def migrate_layout(log=print) -> None:
     """Before 1.1 one output folder held the clips and the work files together. Videos go to the
-    Clips folder (Demos, Recordings, Rejected), the rest to data/work; the clip list follows."""
+    Clips folder (in Demos, Recordings and Rejected, sorted as they were), the rest to data/work;
+    the clip list follows."""
     st = load()
     old = st.get("out_folder")
     if not old:
@@ -183,7 +185,7 @@ def out() -> Path:
 
 
 def clips() -> Path:
-    """Where finished videos go (with Demos, Recordings and Rejected inside)."""
+    """Where finished videos go (rejected ones in Rejected inside it)."""
     c = load().get("clips_folder")
     return Path(c) if c else ROOT / "Clips"
 

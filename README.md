@@ -84,7 +84,7 @@ on YouTube, Discord or social media until someone sits through the whole match w
 2. **plays only those moments again at normal speed** and records picture and sound, checks every clip for
    stutter and records a choppy moment once more;
 3. **cuts each moment into a clip** with a few seconds of build-up and aftermath, named after the match, the map,
-   the time and what happened, and sorts it into a folder per kind of moment;
+   the time and what happened, all in one folder;
 4. lets you **review** the clips in its own window: keep the good ones, reject the rest.
 
 It does the same for gameplay you recorded with **OBS or Streamlabs**: it *reads the kill messages from the
@@ -206,11 +206,13 @@ When it says **All set**, press *Open Demos*.
 3. Watch the progress in the status bar at the bottom; press <kbd>`</kbd> for the console with every message.
 4. When the job is done, a notice tells you how many new clips there are. Press <kbd>3</kbd> (or the *Clips*
    menu) to review them.
-5. Your videos are in **`Clips\Demos\<kind of moment>\`**, for example:
+5. Your videos are all in **`Clips\`**, named `<date time> - <map> - <time in the match> - <what happened>`:
 
 ```
-Clips\Demos\Monster Kill\2026-04-19 21.42 CTF-Rune - 07m00s Monster Kill + Flag Return.mp4
+Clips\2026-04-19 21.42 - Rune - 07m00s - Monster Kill + Flag Return.mp4
 ```
+
+   Sorted by name, the clips of one match stand together in the order they happened.
 
 > **While recording:** do not minimise the game window, and keep music, videos and voice chat quiet: every
 > sound your PC plays ends up in the clip (or pick the game's output device in *Options → Speed and sound*).
@@ -260,7 +262,7 @@ Point the folder at the top to where OBS or Streamlabs saves (*Change*). Then ei
 | **Read again** | Read a recording from scratch and list its moments again; nothing is cut, your clips stay. |
 | Status | *Not read yet* · *Moments found* (read, nothing cut) · *Clips made* · *still being written?* (a recording OBS is still writing is skipped until it is finished) |
 
-Clips go to **`Clips\Recordings\`**.
+Clips go to **`Clips\`** too, named after the recording: `2026-04-19 21-40-02 - 13m29s - Multi Kill + Flag Return.mp4`.
 
 *Your player name*: leave empty to detect it, or type the name used in those recordings. The name that was found
 is remembered per recording, so the moments shown are the same ones that get cut.
@@ -280,7 +282,7 @@ filters (kind of moment, state, demos vs recordings).
 | **Restore** | Moves a rejected clip back. |
 | **Delete** (red bin) | Deletes the clip file for good to free disk space. A confirmation shows what is deleted and how much space it frees, and that it cannot be undone. |
 | **Delete rejected** | Appears when there are rejected clips: deletes all of them at once, showing their number and total size first. |
-| **Open clips folder** | Opens `Clips\` in Explorer (Demos, Recordings and Rejected are inside). |
+| **Open clips folder** | Opens `Clips\` in Explorer (rejected clips are in `Rejected\` inside it). |
 | Folder icon | Shows that one clip in Explorer. |
 | Warning text | A clip with a possible problem (for example a multi kill level worked out from the kill times because its text could not be read) says so under its title; the *With a warning* filter lists them. |
 | **Choppy** tag | The clip stuttered in both recordings (see [Smooth clips](#smooth-clips-the-stutter-check)); the line below says where (*choppy at 0:03 (about 30 fps)*) and adds *the stutter is in the demo itself* when both recordings stuttered at the same spot. |
@@ -457,7 +459,7 @@ flowchart LR
         DL[("packs\\downloads")]
     end
 
-    CLIPS[("Clips\\ Demos · Recordings · Rejected")]
+    CLIPS[("Clips\\ all clips · Rejected")]
     NET(("Internet<br/>gyan.dev · redirects · medor<br/>Unreal Archive · Wayback · GitHub"))
 
     BAT --> SRV
@@ -508,7 +510,7 @@ sequenceDiagram
     K->>F: cut + encode each part
     K->>K: stutter check (exact frame repeats, your deaths left out)
     alt smooth
-        F-->>C: Clips\Demos\<kind>\<date> <map> - <time> <labels>.mp4
+        F-->>C: Clips\<date time> - <map> - <time> - <labels>.mp4
         K->>K: clip_index.json, parts_done.txt (what is recorded)
     else choppy, first recording
         K->>K: hold in _work\choppy (not done yet)
@@ -1049,10 +1051,9 @@ sequenceDiagram
 Killcam99\
 ├─ Killcam99.bat              launcher: finds app\, hides it, picks app\python or system Python
 ├─ README.txt                 manual for players
-├─ Clips\                     finished videos (clips_folder)
-│  ├─ Demos\<kind>\           e.g. Monster Kill, Godlike, Flag Return
-│  ├─ Recordings\<kind>\
-│  └─ Rejected\
+├─ Clips\                     finished videos, all together (clips_folder)
+│  ├─ Rejected\               clips you rejected
+│  └─ Demos\<kind>\, Recordings\<kind>\   only clips from before 1.4.0
 └─ app\                       (hidden)
    ├─ *.py, killcam_app.html, icon.svg
    ├─ hook\UT2VidHook.u       pre-built add-on
@@ -1257,6 +1258,10 @@ Every non-obvious choice, with what was considered and why it went this way.
 - The visible `Clips` folder holds **only videos**. Ledgers (`parts_done.txt`, `events.txt`, `check.txt`), scans,
   the clip list and temporary recordings live in `app\data\work`. Clip paths in `clip_index.json` are relative to
   the clips folder, so the folder can be moved or changed in Options.
+- **One folder** (since 1.4.0; before, one per kind of moment): the name says it all, `<date time> - <map> -
+  <time in the match> - <what happened>`, and the Clips page filters by kind. Older clips are not moved or renamed;
+  a moment is recognised by title and time in both name forms, so nothing is made twice. Minutes count on past one
+  hour (`65m03s`), which keeps the order right. A name another demo or recording already has gets ` (2)`.
 </details>
 
 <details>

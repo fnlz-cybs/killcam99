@@ -50,11 +50,11 @@
 
   Killcam99.bat     Start Killcam '99. Also accepts files dropped on it.
   README.txt        This manual.
-  Clips\            Your finished videos. Created on the first start.
-     Demos\           clips made from demos, one folder per kind of moment
-                      (Monster Kill, Godlike, Flag Return, ...)
-     Recordings\      clips cut from your OBS / Streamlabs recordings
+  Clips\            Your finished videos, all in this one folder. Created on
+                    the first start.
      Rejected\        clips you rejected; Restore in the app puts them back
+     Demos\, Recordings\   only if you had clips before 1.4.0: those stay
+                      where they are
   app\              Everything Killcam '99 needs to run. This folder is
                     hidden; you never have to open it. Inside:
      python\          a private copy of Python (nothing is installed on
@@ -296,7 +296,9 @@
      "13:29 Multi Kill + Flag Return"; a tick means it is cut already.
      Click the moments you want (they turn blue) and press "Cut these
      moments". That takes only seconds: the saved reading is used.
-  3. The clips go to Clips\Recordings.
+  3. The clips go to the Clips folder, next to the ones from your demos. Their
+     names start with the name of the recording, for example
+       2026-04-19 21-40-02 - 13m29s - Multi Kill + Flag Return.mp4
 
   Per recording: "Find moments" reads one new recording, "Cut all" cuts all
   its moments that are not cut yet, "Read again" reads it from scratch and
@@ -360,7 +362,7 @@
   the next time.
 
   A multi kill the game called more than once in a clip gets its count:
-    2026-04-19 21.42 CTF-Rune - 07m00s x3 Monster Kill.mp4
+    2026-04-19 21.42 - Rune - 07m00s - x3 Monster Kill.mp4
   Every Monster Kill call counts: UT calls it for the 5th kill of a streak and
   for each one after it, so 7 kills in one streak are x3 Monster Kill, and so
   are three separate Monster Kills in one clip. Clips you already have keep
@@ -368,7 +370,11 @@
 
   Clip file names tell you everything: date and time of the match, the map,
   the time in the match and what happened, for example
-    2026-04-19 21.42 CTF-Rune - 07m00s Monster Kill + Flag Return.mp4
+    2026-04-19 21.42 - Rune - 07m00s - Monster Kill + Flag Return.mp4
+  Sorted by name, the clips of one match stand together in the order they
+  happened. To see one kind of moment (Monster Kill, Flag Return, ...), use the
+  buttons on the Clips page. Two clips that would get the same name: the second
+  one ends in (2).
 
 
 -------------------------------------------------------------------------------

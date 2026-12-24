@@ -2135,14 +2135,15 @@ def clip_encoder_args(enc_args: list[str], quality: str) -> list[str]:
 
 
 def make_clips(ffmpeg: str, video: Path, stem: str, source_name: str, hits, args, enc_args,
-               clip_dir: Path, ext: str, audio: Path | None = None, audio_offset: float = 0.0,
+               ext: str, audio: Path | None = None, audio_offset: float = 0.0,
                copy: bool = False, source: str = "demo") -> list[Path]:
     """Cut [hit - before, hit + after] around each detection (overlapping windows merged).
     audio/audio_offset: take the sound from a separate file whose t=0 sits at video time
     audio_offset. copy: cut without re-encoding (fast, starts on the nearest key frame)."""
     if not hits:
         return []
-    clip_dir.mkdir(parents=True, exist_ok=True)
+    origin = video if source == "obs" else Path(source_name)
+    made = clips_made(args, args.overwrite) if source == "obs" else {}
     spans: list[list] = []
     for t, name, _z in sorted(hits):
         a, b = max(0.0, t - args.clip_before), t + args.clip_after
@@ -2155,7 +2156,9 @@ def make_clips(ffmpeg: str, video: Path, stem: str, source_name: str, hits, args
     for a, b, names in spans:
         first = min(t for t, n, _ in hits if a <= t <= b)
         names = order_names(names)
-        dst = clip_dest(clip_dir, names, stem, first, ext)
+        if same_moment_made(clip_name(names, stem, first, ext), made, source, origin):
+            continue
+        dst = clip_path(args, names, stem, first, ext, source, origin)
         dst.parent.mkdir(parents=True, exist_ok=True)
         cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{a:.3f}", "-i", str(video)]
         if audio is not None:
@@ -2180,7 +2183,7 @@ def make_clips(ffmpeg: str, video: Path, stem: str, source_name: str, hits, args
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         if r.returncode == 0:
             out.append(dst)
-            add_to_index(args, dst, source=source, origin=source_name, category=clip_category(names),
+            add_to_index(args, dst, source=source, origin=source_name, path=str(origin), category=clip_category(names),
                          labels=[display(x) for x in names], t_call=first, check="found by sound only",
                          warn=False, timing="sound")
         else:
@@ -3275,7 +3278,7 @@ DISPLAY = {"doublekill": "Double Kill", "multikill": "Multi Kill", "megakill": "
            "unstoppable": "Unstoppable", "godlike": "Godlike", "whickedsick": "Wicked Sick", "wickedsick": "Wicked Sick",
            "fckill": "Flag Carrier Kill", "flagreturn": "Flag Return", "capture": "Capture", "caprun": "Capture Run",
            "firstblood": "First Blood", "headshot": "Headshot"}
-# which call names the clip's folder: the special combos first, then the rarest call
+# which call names the clip's kind (the filter on the Clips page): the special combos first, then the rarest call
 CATEGORY_ORDER = ["caprun", "capture", "flagreturn", "fckill", "holyshit", "ludicrouskill", "whickedsick", "wickedsick",
                   "godlike", "monsterkill", "unstoppable", "ultrakill", "dominating", "megakill", "rampage",
                   "multikill", "rush", "killingspree", "doublekill"]
@@ -3310,19 +3313,93 @@ def safe_name(text: str) -> str:
     return re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", text).strip().rstrip(".")
 
 
-def clip_dest(root: Path, names: list[str], title: str, t_call: float, ext: str) -> Path:
-    """<root>/<call type>/<title> - 12m30s Monster Kill + Flag Return.<ext>"""
-    label = " + ".join(dict.fromkeys(display(n) for n in names))
-    return root / safe_name(clip_category(names)) / f"{safe_name(title)} - {stamp_of(t_call)} {safe_name(label)}.{ext}"
+def clip_name(names: list[str], title: str, t_call: float, ext: str) -> str:
+    """'<title> - 05m46s - x3 Monster Kill + Capture.<ext>', the title being '<date time> - <map>'.
+    Sorted by name, the clips of a match stand together in playing order (so minutes count on past
+    one hour: 65m03s). Long titles and labels are shortened, to stay clear of Windows' path limit."""
+    label = safe_name(" + ".join(dict.fromkeys(display(n) for n in names)))
+    while len(label) > 90 and " + " in label:
+        label = label.rpartition(" + ")[0]
+    mm, ss = divmod(int(max(0, t_call)), 60)
+    return f"{safe_name(title)[:80].strip()} - {mm:02d}m{ss:02d}s - {label}.{ext}"
 
 
-def same_moment_made(dst: Path, names: set[str]) -> bool:
-    """Is there a clip of this moment already, also when it was labelled differently? names: lower
-    case file names. The part before the label ('<title> - 12m30s ') tells the moment."""
-    if dst.name.lower() in names:
-        return True
-    m = re.match(r".* - \d+m\d\ds ", dst.name)
-    return bool(m) and any(n.startswith(m.group(0).lower()) for n in names)
+def moment_key(name: str) -> str:
+    """The moment a clip's file name stands for: title and time in the match, without the label. The
+    same for a name from before 1.4.0 ('2026-12-07 22.19 Duku-PG1 - 1h05m03s Capture Run.mp4') and one
+    from now ('2026-12-07 22.19 - Duku-PG1 - 65m03s - Capture Run.mp4'). Other files: their name."""
+    m = re.match(r"(.*) - (?:(\d+)h)?(\d+)m(\d\d)s(?: - | )", name)
+    if not m:
+        return name.lower()
+    title = m.group(1).lower().replace(" - ", " ")[:70].strip()  # [:70]: old names were not shortened
+    return f"{title}|{int(m.group(2) or 0) * 3600 + int(m.group(3)) * 60 + int(m.group(4))}"
+
+
+def same_source(x: dict, source: str, origin: Path) -> bool:
+    """Was clip list entry x made from this demo / recording? Demos go by file name. A recording
+    may have been moved or remuxed (.mkv, .mp4): another one is one of the same name in another
+    folder while the first still exists."""
+    o = Path(x.get("origin") or "")
+    if x.get("source") != source or o.stem.lower() != origin.stem.lower():
+        return False
+    p = Path(x.get("path") or "")
+    return source == "demo" or p.name == "" or p.parent == origin.parent or not p.is_file()
+
+
+def same_moment(x: dict, t_call: float, labels) -> bool:
+    return x.get("t_call") is not None and abs(x["t_call"] - t_call) < 0.6 and set(x.get("labels") or ()) == set(labels)
+
+
+def clips_made(args, deleted_only: bool = False) -> dict[str, list]:
+    """Moments that have a clip: moment_key -> clip list entries (None: a file that is not listed).
+    Rejected clips count, and so do clips deleted in the app to free space."""
+    items = read_index(args)
+    listed = {str(x.get("file")).lower(): x for x in items}
+    made: dict[str, list] = {}
+    for rel, name in [] if deleted_only else clip_files(args.out):
+        made.setdefault(moment_key(name), []).append(listed.get(rel))
+    for x in items:
+        if x.get("status") == "deleted":
+            made.setdefault(moment_key(Path(x["file"]).name), []).append(x)
+    return made
+
+
+def same_moment_made(name: str, made: dict[str, list], source: str, origin: Path) -> bool:
+    """Has this source a clip of this moment already, also when it was labelled differently?"""
+    return any(x is None or same_source(x, source, origin) for x in made.get(moment_key(name), ()))
+
+
+_CLIP_PLACES: dict = {}  # this run: moment -> its clip's path (a held choppy clip is not on disk)
+_CLIP_LOCK = threading.Lock()
+
+
+def clip_path(args, names: list[str], title: str, t_call: float, ext: str, source: str, origin: Path) -> Path:
+    """Where to save the clip of a moment. The same clip made before is replaced where it is (also in a
+    folder from before 1.4.0); else a name in the Clips folder that no other clip has: 'name (2)'
+    when another demo or recording gives the same name."""
+    d, items = clip_dirs(args.out), read_index(args)
+    labels = [display(n) for n in names]
+    key = (source, str(origin).lower(), round(t_call, 1), frozenset(labels), ext)
+    with _CLIP_LOCK:
+        if key in _CLIP_PLACES:
+            return _CLIP_PLACES[key]
+        files = {rel for rel, _name in clip_files(args.out)}
+        dst = next((d["base"] / x["file"] for x in items if x.get("status") != "deleted" and same_source(x, source, origin)
+                    and same_moment(x, t_call, labels) and Path(x["file"]).suffix.lower() == f".{ext}"
+                    and (x["file"].lower() in files or (d["base"] / x["file"]).exists())), None)
+        name, n = Path(clip_name(names, title, t_call, ext)), 1
+        while dst is None:
+            p = d["clips"] / (name.name if n == 1 else f"{name.stem} ({n}){name.suffix}")
+            rel = str(p.relative_to(d["base"])).lower()
+            x = next((x for x in items if str(x.get("file")).lower() == rel
+                      and (rel in files or x.get("status") == "deleted")), None)
+            if (p not in _CLIP_PLACES.values()
+                    and (same_source(x, source, origin) if x else rel not in files or p.name.lower() in (
+                        ledger_names(origin, args) if source == "demo" else ()))):
+                dst = p
+            n += 1
+        _CLIP_PLACES[key] = dst
+        return dst
 
 
 _MAP_CACHE: dict[str, str | None] = {}
@@ -3347,7 +3424,7 @@ def demo_map(demo: Path, args) -> str | None:
 
 
 def demo_title(demo: Path, args) -> str:
-    """'2026-11-14 00.56 Klondike-PG1' (start and map of the demo), else the demo's own name."""
+    """'2026-11-14 00.56 - Klondike-PG1' (start and map of the demo), else the demo's own name."""
     r = load_scan(demo, args) or {}
     st, _exact = demo_start_exact(demo, r.get("total") or scan_total(demo))
     mp = demo_map(demo, args)
@@ -3355,18 +3432,49 @@ def demo_title(demo: Path, args) -> str:
         mp = re.sub(r"^(CTF|DM|DOM|AS|TDM|CTF4|BT)-", "", mp, flags=re.I)
     if st is None:
         return demo.stem
-    return dt.datetime.fromtimestamp(st).strftime("%Y-%m-%d %H.%M") + (f" {mp}" if mp else f" {demo.stem}")
+    return dt.datetime.fromtimestamp(st).strftime("%Y-%m-%d %H.%M") + f" - {mp or demo.stem}"
 
 
 def clip_dirs(out: Path) -> dict[str, Path]:
-    """Where finished videos go. Killcam '99: the Clips folder (Demos, Recordings, Rejected), with
-    the bookkeeping in the work folder <out>. The bare converter: everything under <out>."""
+    """Where finished videos go. Killcam '99: straight into the Clips folder (rejected ones in Rejected),
+    with the bookkeeping in the work folder <out>. The bare converter: <out>/clips and <out>/rejected.
+    'all': every folder with clips; before 1.4.0 they were sorted into Demos/<kind>, Recordings/<kind>
+    (bare: clips/<kind>, obs_clips/<kind>), and those stay where they are."""
     if kc_config:
         b = kc_config.clips()
-        return {"base": b, "clips": b / "Demos", "obs_clips": b / "Recordings", "rejected": b / "Rejected",
-                "ledgers": out}
-    return {"base": out, "clips": out / "clips", "obs_clips": out / "obs_clips", "rejected": out / "rejected",
-            "ledgers": out / "clips"}
+        return {"base": b, "clips": b, "rejected": b / "Rejected", "ledgers": out, "all": [b]}
+    return {"base": out, "clips": out / "clips", "rejected": out / "rejected", "ledgers": out / "clips",
+            "all": [out / "clips", out / "obs_clips", out / "rejected"]}
+
+
+def clip_files(out: Path) -> list[tuple[str, str]]:
+    """Every video in the clip folders, also rejected ones: (its path as in the clip list, its file
+    name), both lower case. At most three folders deep (Rejected/Demos/<kind>): the Clips folder may
+    be one that holds a lot more."""
+    d = clip_dirs(out)
+    found = []
+    for root in d["all"]:
+        for cur, subs, files in os.walk(root):
+            parts = Path(cur).relative_to(d["base"]).parts
+            if len(parts) >= 3:
+                subs.clear()
+            if parts and parts[0].lower() == d["rejected"].name.lower():
+                parts = parts[1:]
+            found += [(str(Path(*parts, f)).lower(), f.lower()) for f in files if Path(f).suffix.lower() in VIDEO_EXTS]
+    return found
+
+
+def recording_files(src: Path, args) -> list[Path]:
+    """The videos in the recordings folder, without Killcam '99's own clips: the Clips folder may lie
+    inside it. When it is the same folder (or one around it), clips are told by the clip list and
+    their names."""
+    base = clip_dirs(args.out)["base"]
+    around = inside(src, base)
+    skip = [args.out] + ([base] if inside(base, src) and not around else [])
+    own = {Path(str(x.get("file"))).name.lower() for x in read_index(args)} if around else set()
+    return [p for p in src.rglob("*") if p.suffix.lower() in VIDEO_EXTS and p.is_file()
+            and not any(inside(p, d) for d in skip)
+            and not (around and (p.name.lower() in own or moment_key(p.name) != p.name.lower()))]
 
 
 def ledger_dir(args) -> Path:
@@ -3380,17 +3488,25 @@ def index_file(args) -> Path:
     return args.out / "clip_index.json"
 
 
+def read_index(args) -> list[dict]:
+    import json
+    try:
+        return json.loads(index_file(args).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+
+
 def add_to_index(args, clip: Path, **info) -> None:
     """Every clip made is listed in <out>/clip_index.json; the review page reads it."""
     import json
     f = index_file(args)
-    try:
-        items = json.loads(f.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        items = []
+    items = read_index(args)
     base = clip_dirs(args.out)["base"]
     rel = str(clip.resolve().relative_to(base.resolve())) if inside(clip, base) else str(clip)
-    items = [x for x in items if x.get("file") != rel]
+    # its place in the list, and the memory of this moment's deleted clip, go to the new clip
+    items = [x for x in items if str(x.get("file")).lower() != rel.lower() and not (
+        x.get("status") == "deleted" and same_source(x, info["source"], Path(info.get("path") or info["origin"]))
+        and same_moment(x, info["t_call"], info["labels"]))]
     items.append({"file": rel, "created": time.time(), "run": RUN_ID, "status": "new", **info})
     f.parent.mkdir(parents=True, exist_ok=True)
     tmp = f.with_suffix(".tmp")
@@ -3420,19 +3536,18 @@ def existing_clip_names(args) -> set[str]:
     Looked up at most every few seconds: part_done asks for every part of every demo."""
     root = args.out
     if _CLIP_NAMES["root"] != root or time.time() - _CLIP_NAMES["t"] > 3:
-        names = set()
-        for sub in ("clips", "rejected"):
-            d = clip_dirs(root)[sub]
-            if d.is_dir():
-                names |= {f.name.lower() for f in d.rglob("*") if f.is_file()}
-        try:  # deleted in the app to free space: counts as made, so it is not recorded again
-            import json
-            names |= {Path(x["file"]).name.lower() for x in json.loads(index_file(args).read_text(encoding="utf-8"))
-                      if x.get("status") == "deleted"}
-        except (OSError, ValueError):
-            pass
+        names = {name for _rel, name in clip_files(root)}
+        # deleted in the app to free space: counts as made, so it is not recorded again
+        names |= {Path(x["file"]).name.lower() for x in read_index(args) if x.get("status") == "deleted"}
         _CLIP_NAMES.update(t=time.time(), root=root, names=names)
     return _CLIP_NAMES["names"]
+
+
+def ledger_names(demo: Path, args) -> set[str]:
+    """The clip file names parts_done.txt has for a demo."""
+    f = parts_ledger(args)
+    rows = [line.split("\t") for line in f.read_text(encoding="utf-8").splitlines()] if f.exists() else []
+    return {c[4].strip().lower() for c in rows if len(c) >= 5 and c[0] == demo.name}
 
 
 def part_done(demo: Path, part, args) -> bool:
@@ -3464,7 +3579,7 @@ def part_done(demo: Path, part, args) -> bool:
 
 def part_clip_path(demo: Path, part, args) -> Path:
     _a, _b, names, t_call = part
-    return clip_dest(clip_dirs(args.out)["clips"], names, demo_title(demo, args), t_call, args.format)
+    return clip_path(args, names, demo_title(demo, args), t_call, args.format, "demo", demo)
 
 
 def scan_first(todo: list[Path], args, ut_dir: Path) -> list[Path] | None:
@@ -4334,7 +4449,7 @@ def obs_ledger(args) -> dict[str, tuple[str, float]]:
 
 def obs_mode(args, ut_dir: Path | None) -> int:
     """Find Mega Kill+/Unstoppable+ calls in screen recordings (OBS, ReLive, ...) and cut clips.
-    The recordings are only read; clips and bookkeeping go to <out>/obs_clips."""
+    The recordings are only read; clips go to the Clips folder, bookkeeping to <out>."""
     src = Path(args.obs) if args.obs else Path(os.environ.get("USERPROFILE", str(Path.home()))) / "Videos"
     if not src.exists() and not getattr(args, "obs_files", None):
         say(f"PROBLEM: folder not found: {src}")
@@ -4355,7 +4470,7 @@ def obs_mode(args, ut_dir: Path | None) -> int:
     if not any(re.search(args.clip_on, n, re.I) for n in templates):
         say(f"PROBLEM: no announcer sounds matching '{args.clip_on}' in {ut_dir / 'Sounds'}")
         return 1
-    out_dir = clip_dirs(args.out)["obs_clips"]
+    out_dir = clip_dirs(args.out)["clips"]
     done_file = args.out / "obs_processed.txt"
     ledger = obs_ledger(args)
     newest_scan = max((f.stat().st_mtime for f in (args.out / "scans").glob("*.json")), default=0.0) \
@@ -4366,8 +4481,7 @@ def obs_mode(args, ut_dir: Path | None) -> int:
     if explicit:
         files = explicit
     else:
-        files = sorted(p for p in src.rglob("*")
-                       if p.is_file() and p.suffix.lower() in VIDEO_EXTS and not inside(p, args.out))
+        files = sorted(recording_files(src, args))
     if args.only:
         files = [p for p in files if args.only.lower() in p.name.lower()]
     enc = clip_encoder_args(pick_encoder(ffmpeg, args.encoder), args.clip_quality) if args.obs_reencode else []
@@ -4438,6 +4552,7 @@ def obs_mode(args, ut_dir: Path | None) -> int:
             ext = args.format
         if links:
             clips = []
+            made = clips_made(args, args.overwrite)
             for L in links:
                 r, off = L["r"], L["offset"]
                 pad = 3.0 if L["time_only"] else 0.0
@@ -4452,22 +4567,22 @@ def obs_mode(args, ut_dir: Path | None) -> int:
                 demo_file = find_demo_file(r["demo"], args)
                 mp = demo_map(demo_file, args) if demo_file else map_from_filename(r["demo"])
                 if mp:
-                    title += " " + re.sub(r"^(CTF|DM|DOM|AS|TDM|CTF4|BT)-", "", mp, flags=re.I)
+                    title += " - " + re.sub(r"^(CTF|DM|DOM|AS|TDM|CTF4|BT)-", "", mp, flags=re.I)
                 for a, b, names, t_call in plan_parts(L["messages"], args):
                     va, vb = a + off - pad, b + off + pad
                     if vb <= 0 or va >= dur:
                         continue
                     va, vb = max(0.0, va), min(dur, vb)
-                    dst = clip_dest(out_dir, names, title, t_call + off, ext)
-                    if dst.exists() and not args.overwrite:
+                    if same_moment_made(clip_name(names, title, t_call + off, ext), made, "obs", f):
                         continue
+                    dst = clip_path(args, names, title, t_call + off, ext, "obs", f)
                     say(f"    {fmt_dur(t_call + off)}  {'+'.join(names)}  (demo {fmt_dur(t_call)})")
                     ok_cut = (cut_span(ffmpeg, f, va, vb - va, dst, enc, None, 0.0, ext, cover_marker=False)
                               if args.obs_reencode
                               else cut_copy(ffmpeg, f, va, vb - va, dst))
                     if ok_cut:
                         clips.append(dst)
-                        add_to_index(args, dst, source="obs", origin=f.name, category=clip_category(names),
+                        add_to_index(args, dst, source="obs", origin=f.name, path=str(f), category=clip_category(names),
                                      labels=[display(x) for x in names], t_call=t_call + off,
                                      check=("timed by the clocks only" if L["time_only"]
                                             else f"linked to {r['demo']}, {L['matched']} calls line up"),
@@ -4500,7 +4615,7 @@ def obs_mode(args, ut_dir: Path | None) -> int:
                     hits.append((t, n, z))
         for t, n, z in sorted(hits):
             say(f"    {fmt_dur(t)}  {n}  (score {z:.0f})")
-        clips = make_clips(ffmpeg, f, f.stem, f.name, hits, args, enc, out_dir, ext, copy=not args.obs_reencode,
+        clips = make_clips(ffmpeg, f, f.stem, f.name, hits, args, enc, ext, copy=not args.obs_reencode,
                            source="obs")
         say(f"  {len(clips)} clip(s) saved" + (f" in {out_dir}" if clips else ""))
         n_clips += len(clips)
@@ -5488,8 +5603,8 @@ def convert_one(demo: Path, args, ut_exe: Path, sysdir: Path, extra_dirs: list[P
             for t, name, z in hits:
                 say(f"    {fmt_dur(t)}  {name}  " + ("(game message)" if z < 0 else f"(score {z:.0f})"))
             clips = make_clips(ffmpeg, vid_tmp, demo.stem, demo.name, hits, args,
-                               clip_encoder_args(enc_args, args.clip_quality), clip_dirs(args.out)["clips"],
-                               args.format, audio=wav_tmp, audio_offset=offset)
+                               clip_encoder_args(enc_args, args.clip_quality), args.format,
+                               audio=wav_tmp, audio_offset=offset)
             say(f"  {len(clips)} clip(s) saved" + (f" in {clips[0].parent}" if clips else ""))
             ok = True
             if stopped_early:
@@ -5524,7 +5639,7 @@ def convert_one(demo: Path, args, ut_exe: Path, sysdir: Path, extra_dirs: list[P
                 for t, name, z in hits:
                     say(f"    {fmt_dur(t)}  {name}  " + ("(game message)" if z < 0 else f"(score {z:.0f})"))
                 clips = make_clips(ffmpeg, final, demo.stem, demo.name, hits, args,
-                                   clip_encoder_args(enc_args, args.clip_quality), clip_dirs(args.out)["clips"], args.format)
+                                   clip_encoder_args(enc_args, args.clip_quality), args.format)
                 say(f"  {len(clips)} clip(s) saved" + (f" in {clips[0].parent}" if clips else ""))
             if args.clips_only:
                 f = clips_done_file(args)

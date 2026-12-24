@@ -41,7 +41,7 @@ def _core():
     """The demo tool's module. When it is the running script it is '__main__' (importing it by
     name would create a second copy with its own settings)."""
     m = sys.modules.get("__main__")
-    if m is not None and hasattr(m, "plan_parts") and hasattr(m, "clip_dest"):
+    if m is not None and hasattr(m, "plan_parts") and hasattr(m, "clip_path"):
         return m
     import ut99_dem2video
     return ut99_dem2video
@@ -1076,30 +1076,27 @@ def recording_messages(r: dict, rec: Path, args, player: str | None = None) -> l
     return to_messages(events, player)
 
 
-def cut_clips(ffmpeg: str, rec: Path, msgs: list[dict], dur: float, args, enc, out_dir: Path,
+def cut_clips(ffmpeg: str, rec: Path, msgs: list[dict], dur: float, args, enc,
               picked: list[float] | None = None) -> list[Path]:
     """Cut the clips of one recording. picked: only the moments at these call times (picked in the
     app; picked means 'cut it', also when it was cut before)."""
     ext = clip_ext(rec, args)
     clips: list[Path] = []
     planned: set[str] = set()
-    try:  # clips you deleted in the app to free space are not cut again (unless picked on purpose)
-        deleted = {Path(x["file"]).name.lower() for x in json.loads(core.index_file(args).read_text(encoding="utf-8"))
-                   if x.get("status") == "deleted"}
-    except (OSError, ValueError):
-        deleted = set()
-    # a clip cut before counts whatever its label was (labels can change with the options)
-    made = deleted | ({f.name.lower() for f in out_dir.rglob("*") if f.is_file()} if out_dir.is_dir() else set())
+    # a clip cut before counts whatever its label was (labels can change with the options); clips you
+    # rejected, or deleted in the app to free space, are not cut again either (unless picked on purpose)
+    made = core.clips_made(args, deleted_only=args.overwrite)
     for a, b, names, t_call in core.plan_parts(msgs, args):
         if b <= 0 or a >= dur:
             continue
         if picked is not None and not any(abs(t_call - p) < 1.0 for p in picked):
             continue
         a, b = max(0.0, a), min(dur, b) if dur else b
-        dst = core.clip_dest(out_dir, names, rec.stem, t_call, ext)
-        planned.add(dst.name)
-        if picked is None and core.same_moment_made(dst, deleted if args.overwrite else made):
+        name = core.clip_name(names, rec.stem, t_call, ext)
+        planned.add(core.moment_key(name))
+        if picked is None and core.same_moment_made(name, made, "obs", rec):
             continue
+        dst = core.clip_path(args, names, rec.stem, t_call, ext, "obs", rec)
         inferred = any(m.get("inferred") and m["class"].endswith("MultiKillMessage") and a <= m["t"] <= b
                        for m in msgs)
         say(f"    {core.fmt_dur(t_call)}  {'+'.join(names)}" + ("  (level from the kill times)" if inferred else ""))
@@ -1107,19 +1104,17 @@ def cut_clips(ffmpeg: str, rec: Path, msgs: list[dict], dur: float, args, enc, o
               if args.obs_reencode else core.cut_copy(ffmpeg, rec, a, b - a, dst))
         if ok:
             clips.append(dst)
-            core.add_to_index(args, dst, source="obs", origin=rec.name, category=core.clip_category(names),
+            core.add_to_index(args, dst, source="obs", origin=rec.name, path=str(rec),
+                              category=core.clip_category(names),
                               labels=[core.display(x) for x in names], t_call=t_call,
                               check=("multi kill level worked out from the kill times (its text was not readable)"
                                      if inferred else "read from the screen"),
                               warn=inferred, timing="screen")
     # clips of this recording from an earlier reading that the current one no longer gives:
     # they are kept (never deleted here), only pointed out
-    try:
-        old = [x for x in json.loads(core.index_file(args).read_text(encoding="utf-8"))
-               if x.get("source") == "obs" and x.get("origin") == rec.name
-               and not core.same_moment_made(Path(x["file"]), {n.lower() for n in planned}) and (core.clip_dirs(args.out)["base"] / x["file"]).exists()]
-    except (OSError, ValueError):
-        old = []
+    old = [x for x in core.read_index(args) if core.same_source(x, "obs", rec)
+           and core.moment_key(Path(x["file"]).name) not in planned
+           and (core.clip_dirs(args.out)["base"] / x["file"]).exists()]
     if picked is not None:
         old = []  # only some moments were asked for: the others are not 'lost'
     for x in old:
@@ -1130,7 +1125,7 @@ def cut_clips(ffmpeg: str, rec: Path, msgs: list[dict], dur: float, args, enc, o
 
 def stream_mode(args, ut_dir: Path | None) -> int:
     """--obs: read the HUD messages of stream recordings and cut the clips. The recordings are
-    only read; clips go to <out>/obs_clips, the readings to <out>/stream_scans."""
+    only read; clips go to the Clips folder, the readings to <out>/stream_scans."""
     src = Path(args.obs) if args.obs else Path(os.environ.get("USERPROFILE", str(Path.home()))) / "Videos"
     explicit = [Path(x) for x in getattr(args, "obs_files", [])]
     if not src.exists() and not explicit:
@@ -1150,11 +1145,10 @@ def stream_mode(args, ut_dir: Path | None) -> int:
         return 1
     if src.is_file():
         explicit.append(src)
-    files = explicit or sorted(p for p in src.rglob("*") if p.is_file() and p.suffix.lower() in core.VIDEO_EXTS
-                               and not core.inside(p, args.out))
+    files = explicit or sorted(core.recording_files(src, args))
     if args.only:
         files = [p for p in files if args.only.lower() in p.name.lower()]
-    out_dir = core.clip_dirs(args.out)["obs_clips"]
+    out_dir = core.clip_dirs(args.out)["clips"]
     done_file = args.out / "obs_processed.txt"
     ledger = core.obs_ledger(args)
     find_only = getattr(args, "obs_find_only", False)
@@ -1211,7 +1205,7 @@ def stream_mode(args, ut_dir: Path | None) -> int:
         picked = picked_map.get(f.name.lower()) if picked_map is not None else None
         if picked_map is not None and picked is None:
             continue
-        clips = cut_clips(ffmpeg, f, msgs, r["duration"], args, enc, out_dir, picked)
+        clips = cut_clips(ffmpeg, f, msgs, r["duration"], args, enc, picked)
         say(f"  {len(clips)} clip(s) saved" + (f" in {out_dir}" if clips else ""))
         n_clips += len(clips)
         n_done += 1
